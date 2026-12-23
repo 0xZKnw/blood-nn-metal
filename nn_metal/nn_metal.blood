@@ -1,0 +1,494 @@
+/// Apple Metal neural-network primitives for FP32 activations.
+///
+/// Every operation encodes into a caller-owned `metal.Encoder` and operates on
+/// flat row-major buffers. BF16 weights are raw `ushort` words (the upper half
+/// of an IEEE FP32 word); FP16 tables are raw Metal `half` values. Metric loops
+/// use `ulong` indices so validated dimensions cannot wrap. Compile once per
+/// device with `Ops.new`, reuse across dispatches, and close after all queued
+/// work has completed.
+namespace nn_metal
+
+/// Largest element count accepted for any one logical tensor view. Products
+/// are checked before dispatch so GPU offsets stay within 32-bit indexing.
+pub const MAX_ELEMS: u64 = 4294967295
+
+// BF16 embedding: one output per thread. The output buffer may be a row view
+// bound at a non-zero buffer offset.
+const OPS_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+inline float nn_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+struct EmbedShape {
+    uint dim;
+    uint token;
+};
+
+struct NormShape {
+    uint dim;
+    float eps;
+};
+
+struct ConvShape {
+    uint dim;
+    uint width;
+    uint slot;
+};
+
+struct SwigluShape {
+    uint total;
+};
+
+struct HeadShape {
+    uint vocab;
+    uint dim;
+};
+
+kernel void embed_bf16(device const ushort* table [[buffer(0)]],
+                       device float* x [[buffer(1)]],
+                       constant EmbedShape& m [[buffer(2)]],
+                       uint gid [[thread_position_in_grid]]) {
+    if (gid >= m.dim) {
+        return;
+    }
+    const ulong index = ulong(m.token) * ulong(m.dim) + ulong(gid);
+    x[gid] = nn_bf16(table[index]);
+}
+
+// One threadgroup of 256 threads per row; each thread owns a strided subset.
+kernel void rmsnorm_rows(device const float* x [[buffer(0)]],
+                         device const ushort* weight [[buffer(1)]],
+                         device float* y [[buffer(2)]],
+                         constant NormShape& m [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint lid [[thread_position_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+
+    const ulong base = ulong(row) * ulong(m.dim);
+    float acc = 0.0f;
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float v = x[base + i];
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(m.dim)) + m.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float normalized = x[base + i] * inv;
+        y[base + i] = nn_bf16(weight[i]) * normalized;
+    }
+}
+
+kernel void residual_rmsnorm_rows(device float* x [[buffer(0)]],
+                                  device const float* branch [[buffer(1)]],
+                                  device const ushort* weight [[buffer(2)]],
+                                  constant NormShape& m [[buffer(3)]],
+                                  uint row [[threadgroup_position_in_grid]],
+                                  uint lid [[thread_position_in_threadgroup]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+
+    const ulong base = ulong(row) * ulong(m.dim);
+    float acc = 0.0f;
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float v = branch[base + i];
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(m.dim)) + m.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float normalized = branch[base + i] * inv;
+        x[base + i] = x[base + i] + nn_bf16(weight[i]) * normalized;
+    }
+}
+
+// projected = [b | c | x], each dim wide. filter is raw BF16 [dim, width].
+// state is FP32 [width, dim] holding b*x in ring slot pos % width.
+kernel void conv_ring(device const float* projected [[buffer(0)]],
+                      device const ushort* filter [[buffer(1)]],
+                      device float* state [[buffer(2)]],
+                      device float* y [[buffer(3)]],
+                      constant ConvShape& m [[buffer(4)]],
+                      uint ch [[thread_position_in_grid]]) {
+    if (ch >= m.dim) {
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    const ulong width = ulong(m.width);
+    const float b = projected[ch];
+    const float c = projected[dim + ulong(ch)];
+    const float x = projected[2ul * dim + ulong(ch)];
+    const float current = b * x;
+    float sum = 0.0f;
+    for (uint tap = 0u; tap < m.width - 1u; ++tap) {
+        const uint hist = uint((ulong(m.slot) + 1ul + ulong(tap)) % width);
+        const float value = state[ulong(hist) * dim + ulong(ch)];
+        sum += value * nn_bf16(filter[ulong(ch) * width + ulong(tap)]);
+    }
+    sum += current * nn_bf16(filter[ulong(ch) * width + width - 1ul]);
+    y[ch] = c * sum;
+    state[ulong(m.slot) * dim + ulong(ch)] = current;
+}
+
+kernel void swiglu(device const float* w1 [[buffer(0)]],
+                   device const float* w3 [[buffer(1)]],
+                   device float* y [[buffer(2)]],
+                   constant SwigluShape& m [[buffer(3)]],
+                   uint gid [[thread_position_in_grid]]) {
+    if (gid >= m.total) {
+        return;
+    }
+    const float g = w1[gid];
+    float silu;
+    if (g >= 0.0f) {
+        silu = g / (1.0f + precise::exp(-g));
+    } else {
+        const float e = precise::exp(g);
+        silu = g * e / (1.0f + e);
+    }
+    y[gid] = silu * w3[gid];
+}
+
+// Eight SIMD groups per threadgroup each score one vocabulary row against x.
+// x is read directly so arbitrary dimensions need no fixed threadgroup tile.
+kernel void head_f16(device const float* x [[buffer(0)]],
+                     device const half* table [[buffer(1)]],
+                     device float* logits [[buffer(2)]],
+                     constant HeadShape& m [[buffer(3)]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint group [[threadgroup_position_in_grid]]) {
+    const ulong row = ulong(group) * 8ul + ulong(sg);
+    if (row >= ulong(m.vocab)) {
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    device const half* wrow = table + row * dim;
+    const uint vecs = m.dim / 4u;
+    const uint tail_start = vecs * 4u;
+    float acc = 0.0f;
+    if ((m.dim & 3u) == 0u) {
+        device const half4* weights = reinterpret_cast<device const half4*>(wrow);
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const float4 w = float4(weights[k]);
+            acc += dot(xv[k], w);
+        }
+    } else {
+        device const float4* xv = reinterpret_cast<device const float4*>(x);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const ulong b = ulong(k) * 4ul;
+            const float4 w = float4(float(wrow[b]), float(wrow[b + 1ul]),
+                                    float(wrow[b + 2ul]), float(wrow[b + 3ul]));
+            acc += dot(xv[k], w);
+        }
+        const uint tail = m.dim - tail_start;
+        if (lane < tail) {
+            const ulong j = ulong(tail_start) + ulong(lane);
+            acc += x[j] * float(wrow[j]);
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        logits[row] = acc;
+    }
+}
+"""
+
+/// Compiled pipelines for the non-attention neural-network operations.
+pub struct Ops {
+    embed_pipe: metal.Pipeline,
+    norm_pipe: metal.Pipeline,
+    residual_pipe: metal.Pipeline,
+    conv_pipe: metal.Pipeline,
+    swiglu_pipe: metal.Pipeline,
+    head_pipe: metal.Pipeline,
+}
+
+priv fn ops_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "nn_metal: pipelines require 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
+/// Compile the kernel bundle once per device with fast math disabled.
+pub fn Ops.new(dev: metal.Device) -> Ops needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    let lib = dev.new_library_with_options(OPS_MSL, opts)?
+    defer lib.close()
+    let embed_pipe = ops_pipeline(dev, lib, "embed_bf16")?
+    errdefer embed_pipe.close()
+    let norm_pipe = ops_pipeline(dev, lib, "rmsnorm_rows")?
+    errdefer norm_pipe.close()
+    let residual_pipe = ops_pipeline(dev, lib, "residual_rmsnorm_rows")?
+    errdefer residual_pipe.close()
+    let conv_pipe = ops_pipeline(dev, lib, "conv_ring")?
+    errdefer conv_pipe.close()
+    let swiglu_pipe = ops_pipeline(dev, lib, "swiglu")?
+    errdefer swiglu_pipe.close()
+    let head_pipe = ops_pipeline(dev, lib, "head_f16")?
+    Ops { embed_pipe, norm_pipe, residual_pipe, conv_pipe, swiglu_pipe, head_pipe }
+}
+
+/// Release every compiled pipeline. Close only after queued work using them
+/// has completed.
+pub fn Ops.close(move ops: Ops) needs { metal.MetalSys } {
+    ops.head_pipe.close()
+    ops.swiglu_pipe.close()
+    ops.conv_pipe.close()
+    ops.residual_pipe.close()
+    ops.norm_pipe.close()
+    ops.embed_pipe.close()
+}
+
+priv fn require_dim(n: u64, what: str) -> () fails { metal.Error } {
+    if n == 0 || n > MAX_ELEMS {
+        fail metal.Error { message: "nn_metal: $what dimensions must be positive and fit 32-bit indexing" }
+    }
+}
+
+priv fn require_positive(n: u64, what: str) -> () fails { metal.Error } {
+    if n == 0 {
+        fail metal.Error { message: "nn_metal: $what must be positive" }
+    }
+}
+
+priv fn checked_elems(a: u64, b: u64, what: str) -> u64 fails { metal.Error } {
+    if a == 0 || b == 0 {
+        fail metal.Error { message: "nn_metal: $what dimensions must be positive" }
+    }
+    if a > MAX_ELEMS / b {
+        fail metal.Error { message: "nn_metal: $what exceeds 32-bit element indexing" }
+    }
+    a * b
+}
+
+priv fn require_eps(eps: f32) -> () fails { metal.Error } {
+    if !eps.is_finite() || eps < 0.0f32 {
+        fail metal.Error { message: "nn_metal: eps must be finite and non-negative" }
+    }
+}
+
+priv fn need(buf: metal.Buffer, bytes: u64, label: str) needs { metal.MetalSys } fails { metal.Error } {
+    if buf.length() < bytes {
+        fail metal.Error { message: "nn_metal: $label buffer too small" }
+    }
+}
+
+priv fn row_elems(row: u64, stride: u64) -> u64 {
+    // Caller checked row against MAX_ELEMS / stride so row + 1 cannot overflow.
+    (row + 1u64) * stride
+}
+
+/// Copy embedding row `token` from raw BF16 [vocab, dim] into FP32 x [dim].
+pub fn Ops.embed(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, token: u64, vocab: u64, dim: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.embed_row(enc, table, x, token, vocab, dim, 0u64)?
+}
+
+/// Copy embedding row `token` into FP32 x row `row` (offset row * dim).
+pub fn Ops.embed_row(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, token: u64, vocab: u64, dim: u64, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let elems = checked_elems(vocab, dim, "embedding table")?
+    if token >= vocab {
+        fail metal.Error { message: "nn_metal: embedding token out of range" }
+    }
+    if row >= MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: embedding output exceeds 32-bit element indexing" }
+    }
+    let out_elems = row_elems(row, dim)
+    need(table, elems * 2, "embedding table")?
+    need(x, out_elems * 4, "embedding output")?
+    let offset = row * dim * 4
+    let params: [u32; 2] = [dim.to_u32(), token.to_u32()]
+    enc.set_pipeline(ops.embed_pipe)?
+    enc.set_buffers(0, [table.at(0), x.at(offset)])?
+    enc.set_u32s(2, params)?
+    enc.dispatch((dim + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// y = RMSNorm(x, raw BF16 weight) over dim elements with epsilon eps.
+pub fn Ops.norm(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, dim: u64, eps: f32) needs { metal.MetalSys } fails { metal.Error } {
+    ops.norm_batch(enc, x, weight, y, dim, eps, 1u64)?
+}
+
+/// Batched RMSNorm over `batch` contiguous row-major rows of length dim.
+pub fn Ops.norm_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, dim: u64, eps: f32, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "norm")?
+    require_eps(eps)?
+    require_positive(batch, "norm batch")?
+    if batch > MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: norm batch exceeds 32-bit element indexing" }
+    }
+    let elems = batch * dim
+    need(x, elems * 4, "norm input")?
+    need(weight, dim * 2, "norm weight")?
+    need(y, elems * 4, "norm output")?
+    let params: [u32; 2] = [dim.to_u32(), eps.to_bits()]
+    enc.set_pipeline(ops.norm_pipe)?
+    enc.set_buffers(0, [x.at(0), weight.at(0), y.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch(batch, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// RMSNorm one input row `row` into the first output row y[0..dim].
+pub fn Ops.norm_row(ops: Ops, enc: metal.Encoder, x: metal.Buffer, weight: metal.Buffer, y: metal.Buffer, dim: u64, eps: f32, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "norm")?
+    require_eps(eps)?
+    if row >= MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: norm row exceeds 32-bit element indexing" }
+    }
+    let x_elems = row_elems(row, dim)
+    need(x, x_elems * 4, "norm input")?
+    need(weight, dim * 2, "norm weight")?
+    need(y, dim * 4, "norm output")?
+    let offset = row * dim * 4
+    let params: [u32; 2] = [dim.to_u32(), eps.to_bits()]
+    enc.set_pipeline(ops.norm_pipe)?
+    enc.set_buffers(0, [x.at(offset), weight.at(0), y.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch(1, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// x += RMSNorm(branch, raw BF16 weight) in place in x.
+pub fn Ops.residual(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, weight: metal.Buffer, dim: u64, eps: f32) needs { metal.MetalSys } fails { metal.Error } {
+    ops.residual_batch(enc, x, branch, weight, dim, eps, 1u64)?
+}
+
+/// Batched in-place residual RMSNorm over `batch` row-major rows.
+pub fn Ops.residual_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, weight: metal.Buffer, dim: u64, eps: f32, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "residual")?
+    require_eps(eps)?
+    require_positive(batch, "residual batch")?
+    if batch > MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: residual batch exceeds 32-bit element indexing" }
+    }
+    let elems = batch * dim
+    need(x, elems * 4, "residual x")?
+    need(branch, elems * 4, "residual branch")?
+    need(weight, dim * 2, "residual weight")?
+    let params: [u32; 2] = [dim.to_u32(), eps.to_bits()]
+    enc.set_pipeline(ops.residual_pipe)?
+    enc.set_buffers(0, [x.at(0), branch.at(0), weight.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch(batch, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Depthwise ring-convolution step for one position over [dim, width] BF16 filter.
+pub fn Ops.conv(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, dim: u64, width: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.conv_row(enc, projected, filter, state, y, pos, dim, width, 0u64)?
+}
+
+/// Ring-convolution step reading projected row `row` and writing y row `row`.
+/// State [width, dim] is shared and updated in ring slot pos % width.
+pub fn Ops.conv_row(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, dim: u64, width: u64, row: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "conv")?
+    require_positive(width, "conv width")?
+    if width > MAX_ELEMS || dim > MAX_ELEMS / 3 {
+        fail metal.Error { message: "nn_metal: conv dimensions exceed 32-bit element indexing" }
+    }
+    let proj_stride = 3u64 * dim
+    if row >= MAX_ELEMS / proj_stride {
+        fail metal.Error { message: "nn_metal: conv row exceeds 32-bit element indexing" }
+    }
+    let proj_elems = row_elems(row, proj_stride)
+    let y_elems = row_elems(row, dim)
+    let filter_elems = checked_elems(dim, width, "conv filter")?
+    need(projected, proj_elems * 4, "conv projected")?
+    need(filter, filter_elems * 2, "conv filter")?
+    need(state, filter_elems * 4, "conv state")?
+    need(y, y_elems * 4, "conv output")?
+    let proj_offset = row * proj_stride * 4
+    let y_offset = row * dim * 4
+    let slot: u32 = (pos % width).to_u32()
+    let params: [u32; 3] = [dim.to_u32(), width.to_u32(), slot]
+    enc.set_pipeline(ops.conv_pipe)?
+    enc.set_buffers(0, [
+        projected.at(proj_offset),
+        filter.at(0),
+        state.at(0),
+        y.at(y_offset),
+    ])?
+    enc.set_u32s(4, params)?
+    enc.dispatch((dim + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// y = silu(w1) * w3 over dim FP32 elements.
+pub fn Ops.swiglu(ops: Ops, enc: metal.Encoder, w1: metal.Buffer, w3: metal.Buffer, y: metal.Buffer, dim: u64) needs { metal.MetalSys } fails { metal.Error } {
+    ops.swiglu_batch(enc, w1, w3, y, dim, 1u64)?
+}
+
+/// Batched elementwise SwiGLU over `batch` contiguous rows of length dim.
+pub fn Ops.swiglu_batch(ops: Ops, enc: metal.Encoder, w1: metal.Buffer, w3: metal.Buffer, y: metal.Buffer, dim: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "swiglu")?
+    require_positive(batch, "swiglu batch")?
+    if batch > MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: swiglu batch exceeds 32-bit element indexing" }
+    }
+    let total = batch * dim
+    need(w1, total * 4, "swiglu w1")?
+    need(w3, total * 4, "swiglu w3")?
+    need(y, total * 4, "swiglu output")?
+    let params: [u32; 1] = [total.to_u32()]
+    enc.set_pipeline(ops.swiglu_pipe)?
+    enc.set_buffers(0, [w1.at(0), w3.at(0), y.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch((total + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// logits = raw FP16 table [vocab, dim] * FP32 x [dim]. x may be larger than
+/// one row; only its first dim elements are read.
+pub fn Ops.head(ops: Ops, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer, vocab: u64, dim: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let table_elems = checked_elems(vocab, dim, "head table")?
+    need(x, dim * 4, "head input")?
+    need(table, table_elems * 2, "head table")?
+    need(logits, vocab * 4, "head logits")?
+    let params: [u32; 2] = [vocab.to_u32(), dim.to_u32()]
+    enc.set_pipeline(ops.head_pipe)?
+    enc.set_buffers(0, [x.at(0), table.at(0), logits.at(0)])?
+    enc.set_u32s(3, params)?
+    enc.dispatch((vocab + 7) / 8, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
