@@ -47,6 +47,12 @@ struct HeadShape {
     uint dim;
 };
 
+struct HeadBatchShape {
+    uint vocab;
+    uint dim;
+    uint batch;
+};
+
 kernel void embed_bf16(device const ushort* table [[buffer(0)]],
                        device float* x [[buffer(1)]],
                        constant EmbedShape& m [[buffer(2)]],
@@ -224,6 +230,143 @@ kernel void head_f16(device const float* x [[buffer(0)]],
         logits[row] = acc;
     }
 }
+
+// Batched FP16 head: one SIMD group scores one vocabulary row against B batch
+// rows at a time, reusing each weight read in registers. B is a compile-time
+// unrolled specialization so every output row follows the exact accumulation
+// and simd_sum order of head_f16 and is bit-identical to scoring that row alone.
+template <uint B, bool Full>
+inline void head_batch_tile(device const float* x,
+                            device const half* wrow,
+                            device float* logits,
+                            HeadBatchShape m,
+                            ulong row,
+                            ulong vocab,
+                            ulong dim,
+                            ulong batch,
+                            ulong row_base,
+                            uint lane) {
+    const uint vecs = m.dim / 4u;
+    const uint tail_start = vecs * 4u;
+    float acc[B];
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        acc[r] = 0.0f;
+    }
+    if ((m.dim & 3u) == 0u) {
+        device const half4* weights = reinterpret_cast<device const half4*>(wrow);
+        for (uint k = lane; k < vecs; k += 32u) {
+            const float4 w = float4(weights[k]);
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (Full || row_base + ulong(r) < batch) {
+                    const ulong xb = (row_base + ulong(r)) * dim;
+                    device const float4* xv = reinterpret_cast<device const float4*>(x + xb);
+                    acc[r] += dot(xv[k], w);
+                }
+            }
+        }
+    } else {
+        for (uint k = lane; k < vecs; k += 32u) {
+            const ulong b = ulong(k) * 4ul;
+            const float4 w = float4(float(wrow[b]), float(wrow[b + 1ul]),
+                                    float(wrow[b + 2ul]), float(wrow[b + 3ul]));
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (Full || row_base + ulong(r) < batch) {
+                    const ulong xb = (row_base + ulong(r)) * dim + b;
+                    const float4 xv = float4(x[xb], x[xb + 1ul], x[xb + 2ul], x[xb + 3ul]);
+                    acc[r] += dot(xv, w);
+                }
+            }
+        }
+        const uint tail = m.dim - tail_start;
+        if (lane < tail) {
+            const ulong j = ulong(tail_start) + ulong(lane);
+            const float wv = float(wrow[j]);
+            #pragma unroll
+            for (uint r = 0u; r < B; ++r) {
+                if (Full || row_base + ulong(r) < batch) {
+                    acc[r] += x[(row_base + ulong(r)) * dim + j] * wv;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (uint r = 0u; r < B; ++r) {
+        const float sum = simd_sum(acc[r]);
+        if (lane == 0u && (Full || row_base + ulong(r) < batch)) {
+            logits[(row_base + ulong(r)) * vocab + row] = sum;
+        }
+    }
+}
+
+template <uint B>
+inline void head_batch_body(device const float* x,
+                             device const half* table,
+                             device float* logits,
+                             HeadBatchShape m,
+                             uint lane,
+                             uint sg,
+                             uint2 group) {
+    const ulong vocab = ulong(m.vocab);
+    const ulong row = ulong(group.x) * 8ul + ulong(sg);
+    if (row >= vocab) {
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    const ulong batch = ulong(m.batch);
+    const ulong row_base = ulong(group.y) * ulong(B);
+    if (row_base >= batch) {
+        return;
+    }
+    device const half* wrow = table + row * dim;
+    if (row_base + ulong(B) <= batch) {
+        head_batch_tile<B, true>(x, wrow, logits, m, row, vocab, dim, batch, row_base, lane);
+    } else {
+        head_batch_tile<B, false>(x, wrow, logits, m, row, vocab, dim, batch, row_base, lane);
+    }
+}
+
+kernel void head_batch2_f16(device const float* x [[buffer(0)]],
+                            device const half* table [[buffer(1)]],
+                            device float* logits [[buffer(2)]],
+                            constant HeadBatchShape& m [[buffer(3)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint2 group [[threadgroup_position_in_grid]]) {
+    head_batch_body<2u>(x, table, logits, m, lane, sg, group);
+}
+
+kernel void head_batch4_f16(device const float* x [[buffer(0)]],
+                            device const half* table [[buffer(1)]],
+                            device float* logits [[buffer(2)]],
+                            constant HeadBatchShape& m [[buffer(3)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint2 group [[threadgroup_position_in_grid]]) {
+    head_batch_body<4u>(x, table, logits, m, lane, sg, group);
+}
+
+kernel void head_batch8_f16(device const float* x [[buffer(0)]],
+                            device const half* table [[buffer(1)]],
+                            device float* logits [[buffer(2)]],
+                            constant HeadBatchShape& m [[buffer(3)]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint2 group [[threadgroup_position_in_grid]]) {
+    head_batch_body<8u>(x, table, logits, m, lane, sg, group);
+}
+
+kernel void head_batch16_f16(device const float* x [[buffer(0)]],
+                             device const half* table [[buffer(1)]],
+                             device float* logits [[buffer(2)]],
+                             constant HeadBatchShape& m [[buffer(3)]],
+                             uint lane [[thread_index_in_simdgroup]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             uint2 group [[threadgroup_position_in_grid]]) {
+    head_batch_body<16u>(x, table, logits, m, lane, sg, group);
+}
 """
 
 /// Compiled pipelines for the non-attention neural-network operations.
@@ -234,6 +377,10 @@ pub struct Ops {
     conv_pipe: metal.Pipeline,
     swiglu_pipe: metal.Pipeline,
     head_pipe: metal.Pipeline,
+    head_batch2_pipe: metal.Pipeline,
+    head_batch4_pipe: metal.Pipeline,
+    head_batch8_pipe: metal.Pipeline,
+    head_batch16_pipe: metal.Pipeline,
 }
 
 priv fn ops_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
@@ -265,12 +412,36 @@ pub fn Ops.new(dev: metal.Device) -> Ops needs { metal.MetalSys } fails { metal.
     let swiglu_pipe = ops_pipeline(dev, lib, "swiglu")?
     errdefer swiglu_pipe.close()
     let head_pipe = ops_pipeline(dev, lib, "head_f16")?
-    Ops { embed_pipe, norm_pipe, residual_pipe, conv_pipe, swiglu_pipe, head_pipe }
+    errdefer head_pipe.close()
+    let head_batch2_pipe = ops_pipeline(dev, lib, "head_batch2_f16")?
+    errdefer head_batch2_pipe.close()
+    let head_batch4_pipe = ops_pipeline(dev, lib, "head_batch4_f16")?
+    errdefer head_batch4_pipe.close()
+    let head_batch8_pipe = ops_pipeline(dev, lib, "head_batch8_f16")?
+    errdefer head_batch8_pipe.close()
+    let head_batch16_pipe = ops_pipeline(dev, lib, "head_batch16_f16")?
+    errdefer head_batch16_pipe.close()
+    Ops {
+        embed_pipe,
+        norm_pipe,
+        residual_pipe,
+        conv_pipe,
+        swiglu_pipe,
+        head_pipe,
+        head_batch2_pipe,
+        head_batch4_pipe,
+        head_batch8_pipe,
+        head_batch16_pipe,
+    }
 }
 
 /// Release every compiled pipeline. Close only after queued work using them
 /// has completed.
 pub fn Ops.close(move ops: Ops) needs { metal.MetalSys } {
+    ops.head_batch16_pipe.close()
+    ops.head_batch8_pipe.close()
+    ops.head_batch4_pipe.close()
+    ops.head_batch2_pipe.close()
     ops.head_pipe.close()
     ops.swiglu_pipe.close()
     ops.conv_pipe.close()
@@ -490,5 +661,50 @@ pub fn Ops.head(ops: Ops, enc: metal.Encoder, x: metal.Buffer, table: metal.Buff
     enc.set_buffers(0, [x.at(0), table.at(0), logits.at(0)])?
     enc.set_u32s(3, params)?
     enc.dispatch((vocab + 7) / 8, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batched FP16 head: row-major FP32 x [batch, dim] against shared raw FP16
+/// table [vocab, dim] into row-major FP32 logits [batch, vocab]. Every output
+/// row is bit-identical to calling `head` on that input row. Weight reads are
+/// reused in registers across 2/4/8/16 batch rows with one dispatch; batches
+/// larger than 16 tile across the grid.
+pub fn Ops.head_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, table: metal.Buffer, logits: metal.Buffer, vocab: u64, dim: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    let table_elems = checked_elems(vocab, dim, "head table")?
+    require_positive(batch, "head batch")?
+    if batch > MAX_ELEMS / dim || batch > MAX_ELEMS / vocab {
+        fail metal.Error { message: "nn_metal: head batch exceeds 32-bit element indexing" }
+    }
+    need(x, batch * dim * 4, "head input")?
+    need(table, table_elems * 2, "head table")?
+    need(logits, batch * vocab * 4, "head logits")?
+    if batch == 1u64 {
+        let params: [u32; 2] = [vocab.to_u32(), dim.to_u32()]
+        enc.set_pipeline(ops.head_pipe)?
+        enc.set_buffers(0, [x.at(0), table.at(0), logits.at(0)])?
+        enc.set_u32s(3, params)?
+        enc.dispatch((vocab + 7u64) / 8u64, 1u64, 1u64, 256u64, 1u64, 1u64)?
+    } else {
+        let params: [u32; 3] = [vocab.to_u32(), dim.to_u32(), batch.to_u32()]
+        let tiles = if batch <= 2u64 {
+            enc.set_pipeline(ops.head_batch2_pipe)?
+            1u64
+        } else if batch <= 4u64 {
+            enc.set_pipeline(ops.head_batch4_pipe)?
+            1u64
+        } else if batch <= 8u64 {
+            enc.set_pipeline(ops.head_batch8_pipe)?
+            1u64
+        } else if batch <= 16u64 {
+            enc.set_pipeline(ops.head_batch16_pipe)?
+            1u64
+        } else {
+            enc.set_pipeline(ops.head_batch16_pipe)?
+            (batch + 15u64) / 16u64
+        }
+        enc.set_buffers(0, [x.at(0), table.at(0), logits.at(0)])?
+        enc.set_u32s(3, params)?
+        enc.dispatch((vocab + 7u64) / 8u64, tiles, 1u64, 256u64, 1u64, 1u64)?
+    }
     enc.memory_barrier(.Buffers)?
 }

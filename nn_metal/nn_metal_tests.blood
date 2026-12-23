@@ -204,6 +204,8 @@ test "invalid dimensions, buffers and eps are rejected before encoding" {
         defer b1.close()
         let bigtab = dev.new_buffer(256)?
         defer bigtab.close()
+        let bhead = dev.new_buffer(64)?
+        defer bhead.close()
         let cb = q.new_command_buffer()?
         defer cb.close()
         let enc = cb.compute_encoder()?
@@ -355,6 +357,37 @@ test "invalid dimensions, buffers and eps are rejected before encoding" {
             false
         } catch { metal.Error { message } => message.contains("indexing") }
         assert bad_head_overflow
+
+        let bad_head_batch_zero = try {
+            ops.head_batch(enc, b8f, bhead, b8f, 4u64, 8u64, 0u64)?
+            false
+        } catch { metal.Error { message } => message.contains("head batch") }
+        assert bad_head_batch_zero
+        let bad_head_batch_table = try {
+            ops.head_batch(enc, b8f, b8u, b8f, 4u64, 8u64, 1u64)?
+            false
+        } catch { metal.Error { message } => message.contains("head table") }
+        assert bad_head_batch_table
+        let bad_head_batch_x = try {
+            ops.head_batch(enc, b8f, bhead, b8f, 4u64, 8u64, 2u64)?
+            false
+        } catch { metal.Error { message } => message.contains("head input") }
+        assert bad_head_batch_x
+        let bad_head_batch_logits = try {
+            ops.head_batch(enc, bigtab, bhead, b1, 4u64, 8u64, 2u64)?
+            false
+        } catch { metal.Error { message } => message.contains("head logits") }
+        assert bad_head_batch_logits
+        let bad_head_batch_overflow = try {
+            ops.head_batch(enc, b8f, bhead, b8f, 1u64, 1u64, 4294967296u64)?
+            false
+        } catch { metal.Error { message } => message.contains("indexing") }
+        assert bad_head_batch_overflow
+        let bad_head_batch_logits_overflow = try {
+            ops.head_batch(enc, b8f, bhead, b8f, 2u64, 1u64, 3000000000u64)?
+            false
+        } catch { metal.Error { message } => message.contains("indexing") }
+        assert bad_head_batch_logits_overflow
 
         // Failed validation leaves the encoder usable for a valid dispatch.
         let w1: [f32; 8] = [0.0, 1.0, -1.0, 2.0, -2.0, 0.5, -0.5, 4.0]
@@ -757,6 +790,76 @@ test "FP16 head matches CPU for aligned and unaligned widths and partial row gro
     }
 }
 
+test "batched FP16 head matches per-row Ops.head bit-for-bit across tails and dimensions" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Ops.new(dev)?
+        defer ops.close()
+
+        let shapes: [(u64, u64, u64); 14] = [
+            (1, 1, 1),
+            (2, 2, 2),
+            (3, 3, 3),
+            (5, 17, 4),
+            (9, 16, 5),
+            (17, 64, 7),
+            (19, 257, 8),
+            (6, 320, 9),
+            (7, 31, 15),
+            (8, 33, 16),
+            (4, 128, 17),
+            (11, 13, 20),
+            (13, 256, 33),
+            (5, 258, 35),
+        ]
+        for idx in 0..shapes.len() {
+            let (vocab, dim, batch) = shapes[idx]
+            let x = f32_pattern(batch * dim, 200 + idx)
+            let table = half_pattern(vocab * dim, 220 + idx)
+            let bx = dev.new_buffer(batch * dim * 4)?
+            defer bx.close()
+            let bt = dev.new_buffer(vocab * dim * 2)?
+            defer bt.close()
+            let bl = dev.new_buffer(batch * vocab * 4)?
+            defer bl.close()
+            bx.write_f32(0, x)?
+            bt.write_u16(0, table)?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            ops.head_batch(enc, bx, bt, bl, vocab, dim, batch)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let got = read_f32s(bl, batch * vocab)?
+
+            let bxr = dev.new_buffer(dim * 4)?
+            defer bxr.close()
+            let blr = dev.new_buffer(vocab * 4)?
+            defer blr.close()
+            for row in 0..batch {
+                bxr.write_f32(0, x.slice(row * dim, (row + 1u64) * dim))?
+                let cb2 = q.new_command_buffer()?
+                defer cb2.close()
+                let enc2 = cb2.compute_encoder()?
+                defer enc2.close()
+                ops.head(enc2, bxr, bt, blr, vocab, dim)?
+                enc2.end()?
+                cb2.commit()?
+                cb2.wait()?
+                let want = read_f32s(blr, vocab)?
+                for i in 0..vocab {
+                    assert got[row * vocab + i].to_bits() == want[i].to_bits()
+                }
+            }
+        }
+    }
+}
+
 @budget(max_heap_allocs: 0)
 priv fn encode_no_alloc(
     enc: metal.Encoder,
@@ -785,6 +888,7 @@ priv fn encode_no_alloc(
     ops.conv(enc, bproj, bfilt, bstate, bc, 0u64, dim, width)?
     ops.conv_row(enc, bproj, bfilt, bstate, bc, 1u64, dim, width, 1u64)?
     ops.head(enc, ba, btab, bc, 8u64, dim)?
+    ops.head_batch(enc, ba, btab, bc, 8u64, dim, batch)?
 }
 
 test "successful encode path does not allocate Blood heap" {
