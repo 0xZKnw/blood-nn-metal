@@ -1,0 +1,645 @@
+namespace nn_metal
+
+priv fn q4_bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+priv fn q4_f32_to_bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits()
+    if (bits & 0x7f800000u32) == 0x7f800000u32 {
+        if (bits & 0x007fffffu32) != 0u32 {
+            return ((bits >> 16u32) | 0x0040u32).to_u16()
+        }
+        return (bits >> 16u32).to_u16()
+    }
+    let rounded = bits + 0x00007fffu32 + ((bits >> 16u32) & 1u32)
+    (rounded >> 16u32).to_u16()
+}
+
+priv fn q4_read_u8s(buf: metal.Buffer, n: u64) -> Vec<u8> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    buf.read(0, mut out)?
+    out
+}
+
+priv fn q4_read_u16s(buf: metal.Buffer, n: u64) -> Vec<u16> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<u16>(n)
+    for _ in 0..n {
+        out.push(0u16)
+    }
+    buf.read_u16(0, mut out)?
+    out
+}
+
+priv fn q4_read_f32s(buf: metal.Buffer, n: u64) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0f32)
+    }
+    buf.read_f32(0, mut out)?
+    out
+}
+
+priv fn q4_rand_u32(i: u64, seed: u64) -> u32 {
+    let h = (i * 2654435761u64 + seed * 40503u64) & 0xffffffffu64
+    let x = h ^ (h >> 13u64)
+    let y = (x * 1274126177u64) & 0xffffffffu64
+    (y ^ (y >> 16u64)).to_u32()
+}
+
+priv fn q4_random_bf16(n: u64, seed: u64, amp: f32) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0..n {
+        let u = (q4_rand_u32(i, seed) >> 8u32).to_f32() / 16777216.0f32
+        let v = (u * 2.0f32 - 1.0f32) * amp
+        out.push(q4_f32_to_bf16_bits(v))
+    }
+    out
+}
+
+priv fn q4_random_f32(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let u = (q4_rand_u32(i, seed) >> 8u32).to_f32() / 16777216.0f32
+        out.push(u * 2.0f32 - 1.0f32)
+    }
+    out
+}
+
+// Known exact matrix: every group spans q = 0..15, so BF16 scale is 1 and
+// bias is 0. Group and row shifts keep all sixteen values in each group while
+// making tile/group offsets distinguishable.
+priv fn q4_known_source(out_dim: u64, in_dim: u64) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(out_dim * in_dim)
+    for row in 0..out_dim {
+        for k in 0..in_dim {
+            let g = k / 64u64
+            let q = (k + g * 5u64 + row * 3u64) % 16u64
+            out.push(q4_f32_to_bf16_bits(q.to_f32()))
+        }
+    }
+    out
+}
+
+priv fn q4_rint_clamp(raw: f32) -> u32 {
+    if raw <= 0.0f32 {
+        return 0u32
+    }
+    if raw >= 15.0f32 {
+        return 15u32
+    }
+    let r64 = raw.to_f64()
+    let floor = std.f64.floor(r64)
+    let frac = r64 - floor
+    let r = floor
+    if frac > 0.5f64 || (frac == 0.5f64 && (floor.to_i64() % 2i64) != 0i64) {
+        r = floor + 1.0f64
+    }
+    if r < 0.0f64 {
+        r = 0.0f64
+    }
+    if r > 15.0f64 {
+        r = 15.0f64
+    }
+    r.to_u32()
+}
+
+priv fn q4_cpu_pack(source: [u16], out_dim: u64, in_dim: u64) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let groups = in_dim / 64u64
+    let weights = Vec.with_capacity<u8>(out_dim * in_dim / 2u64)
+    let scales = Vec.with_capacity<u16>(out_dim * groups)
+    let biases = Vec.with_capacity<u16>(out_dim * groups)
+    for tile in 0..out_dim / 256u64 {
+        for g in 0..groups {
+            for within in 0..256u64 {
+                let row = tile * 256u64 + within
+                let lo = 0.0f32
+                let hi = 0.0f32
+                for j in 0..64u64 {
+                    let v = q4_bf16_to_f32(source[row * in_dim + g * 64u64 + j])
+                    if j == 0u64 || v < lo {
+                        lo = v
+                    }
+                    if j == 0u64 || v > hi {
+                        hi = v
+                    }
+                }
+                let bias_bits = q4_f32_to_bf16_bits(lo)
+                let bias = q4_bf16_to_f32(bias_bits)
+                let range = hi - bias
+                if range < 0.0f32 {
+                    range = 0.0f32
+                }
+                let scale_bits = q4_f32_to_bf16_bits(range / 15.0f32)
+                let scale = q4_bf16_to_f32(scale_bits)
+                scales.push(scale_bits)
+                biases.push(bias_bits)
+                for pair in 0..32u64 {
+                    let qs = [0u32; 2]
+                    for e in 0..2u64 {
+                        let v = q4_bf16_to_f32(source[row * in_dim + g * 64u64 + pair * 2u64 + e])
+                        let q = 0u32
+                        if scale > 0.0f32 {
+                            q = q4_rint_clamp((v - bias) / scale)
+                        }
+                        qs[e] = q
+                    }
+                    weights.push((qs[0] | (qs[1] << 4u32)).to_u8())
+                }
+            }
+        }
+    }
+    (weights, scales, biases)
+}
+
+priv fn q4_cpu_dequant(weights: [u8], scales: [u16], biases: [u16], out_dim: u64, in_dim: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(out_dim * in_dim)
+    let groups = in_dim / 64u64
+    for row in 0..out_dim {
+        let tile = row / 256u64
+        let within = row % 256u64
+        for k in 0..in_dim {
+            let g = k / 64u64
+            let inner = k % 64u64
+            let param = (tile * groups + g) * 256u64 + within
+            let byte = weights[((tile * groups + g) * 256u64 + within) * 32u64 + inner / 2u64]
+            let q = if inner % 2u64 == 0u64 {
+                (byte.to_u32() & 15u32).to_f32()
+            } else {
+                (byte.to_u32() >> 4u32).to_f32()
+            }
+            out.push(q * q4_bf16_to_f32(scales[param]) + q4_bf16_to_f32(biases[param]))
+        }
+    }
+    out
+}
+
+priv fn q4_cpu_project(x: [f32], w_deq: [f32], batch: u64, out_dim: u64, in_dim: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(batch * out_dim)
+    for m in 0..batch {
+        for n in 0..out_dim {
+            let sum = 0.0f64
+            for k in 0..in_dim {
+                let xv = q4_bf16_to_f32(q4_f32_to_bf16_bits(x[m * in_dim + k])).to_f64()
+                sum += xv * w_deq[n * in_dim + k].to_f64()
+            }
+            out.push(sum.to_f32())
+        }
+    }
+    out
+}
+
+test "q4 MPP pack matches CPU nibble layout and known projection" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+
+        let out_dim = 512u64
+        let in_dim = 128u64
+        let batch = 4u64
+        let source = q4_known_source(out_dim, in_dim)
+        let x = q4_random_f32(batch * in_dim, 71)
+        let (want_w, want_s, want_b) = q4_cpu_pack(source, out_dim, in_dim)
+
+        assert q4_weight_bytes(out_dim, in_dim)? == want_w.len()
+        assert q4_param_bytes(out_dim, in_dim)? == want_s.len() * 2u64
+
+        let bsrc = dev.new_buffer(out_dim * in_dim * 2)?
+        defer bsrc.close()
+        let bw = dev.new_buffer(q4_weight_bytes(out_dim, in_dim)?)?
+        defer bw.close()
+        let bs = dev.new_buffer(q4_param_bytes(out_dim, in_dim)?)?
+        defer bs.close()
+        let bb = dev.new_buffer(q4_param_bytes(out_dim, in_dim)?)?
+        defer bb.close()
+        let bx = dev.new_buffer(batch * in_dim * 4)?
+        defer bx.close()
+        let bxp = dev.new_buffer(16u64 * in_dim * 2)?
+        defer bxp.close()
+        let by = dev.new_buffer(batch * out_dim * 4)?
+        defer by.close()
+
+        bsrc.write_u16(0, source)?
+        bx.write_f32(0, x)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        ops.pack(enc, bsrc, bw, bs, bb, out_dim, in_dim)?
+        ops.cast_activation(enc, bx, bxp, in_dim, batch)?
+        ops.project(enc, bxp, bw, bs, bb, by, batch, out_dim, in_dim)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+
+        let got_w = q4_read_u8s(bw, want_w.len())?
+        let got_s = q4_read_u16s(bs, want_s.len())?
+        let got_b = q4_read_u16s(bb, want_b.len())?
+        assert got_w.len() == want_w.len()
+        for i in 0..want_w.len() {
+            assert got_w[i] == want_w[i]
+        }
+        assert got_s.len() == want_s.len()
+        for i in 0..want_s.len() {
+            assert got_s[i] == want_s[i]
+            assert got_b[i] == want_b[i]
+        }
+        // Nibble order: row 0 group 0 stores low nibble for even K.
+        assert got_w[0] == 0x10u8
+        assert got_w[1] == 0x32u8
+        // Row 5 has offset 5 * 32, q = (k + 15) % 16 for even K.
+        assert got_w[5u64 * 32u64] == 0x0fu8
+        // Level 0.0 and 1.0 in every group (BF16).
+        assert got_s[0] == 0x3f80u16
+        assert got_b[0] == 0x0000u16
+        // Group 1 of tile 0 starts after 256 * 32 bytes.
+        assert got_w[8192u64] == 0x65u8
+        // Tile 1 group 0 starts after 512 * 32 bytes; row 1 has q offset 3.
+        assert got_w[16416u64] == 0x43u8
+        // Parameters are [tile][group][within]: tile 1 group 1 row 0.
+        assert got_s[768u64] == 0x3f80u16
+        assert got_b[768u64] == 0x0000u16
+
+        let w_deq = q4_cpu_dequant(got_w, got_s, got_b, out_dim, in_dim)
+        let want_y = q4_cpu_project(x, w_deq, batch, out_dim, in_dim)
+        let got_y = q4_read_f32s(by, batch * out_dim)?
+        let max_err = 0.0f32
+        for i in 0..want_y.len() {
+            let err = (got_y[i] - want_y[i]).abs()
+            if err > max_err {
+                max_err = err
+            }
+            assert err <= 0.0005f32 * (1.0f32 + want_y[i].abs())
+        }
+        assert max_err < 0.01f32
+    }
+}
+
+test "q4 MPP random pack and FP32 projection match CPU reference across shapes" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+
+        // Covers one/two/eight groups, group counts not divisible by four,
+        // output tiles on both p1 (out <= 2048) and p0 (out > 2048) paths, and
+        // batches 1..16 padded to 16 rows.
+        let shapes: [(u64, u64, u64); 10] = [
+            (256, 64, 1),
+            (256, 128, 3),
+            (512, 192, 7),
+            (512, 320, 8),
+            (768, 448, 9),
+            (512, 256, 13),
+            (256, 320, 16),
+            (512, 512, 16),
+            (2304, 192, 5),
+            (2304, 64, 16),
+        ]
+        for case in 0..shapes.len() {
+            let (out_dim, in_dim, batch) = shapes[case]
+            let source = q4_random_bf16(out_dim * in_dim, 101 + case, 1.5f32)
+            let x = q4_random_f32(batch * in_dim, 301 + case)
+            let (want_w, want_s, want_b) = q4_cpu_pack(source, out_dim, in_dim)
+
+            let bsrc = dev.new_buffer(out_dim * in_dim * 2)?
+            defer bsrc.close()
+            let bw = dev.new_buffer(q4_weight_bytes(out_dim, in_dim)?)?
+            defer bw.close()
+            let bs = dev.new_buffer(q4_param_bytes(out_dim, in_dim)?)?
+            defer bs.close()
+            let bb = dev.new_buffer(q4_param_bytes(out_dim, in_dim)?)?
+            defer bb.close()
+            let bx = dev.new_buffer(batch * in_dim * 4)?
+            defer bx.close()
+            let padded = 16u64
+            let bxp = dev.new_buffer(padded * in_dim * 2)?
+            defer bxp.close()
+            let by = dev.new_buffer(batch * out_dim * 4)?
+            defer by.close()
+
+            bsrc.write_u16(0, source)?
+            bx.write_f32(0, x)?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            ops.pack(enc, bsrc, bw, bs, bb, out_dim, in_dim)?
+            ops.cast_activation(enc, bx, bxp, in_dim, batch)?
+            ops.project(enc, bxp, bw, bs, bb, by, batch, out_dim, in_dim)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+
+            let got_w = q4_read_u8s(bw, want_w.len())?
+            let got_s = q4_read_u16s(bs, want_s.len())?
+            let got_b = q4_read_u16s(bb, want_b.len())?
+            for i in 0..want_w.len() {
+                assert got_w[i] == want_w[i]
+            }
+            for i in 0..want_s.len() {
+                assert got_s[i] == want_s[i]
+                assert got_b[i] == want_b[i]
+            }
+
+            // Measured dequantization error is bounded by the local step and
+            // BF16 scale/bias rounding.
+            let groups = in_dim / 64u64
+            let max_deq = 0.0f32
+            for row in 0..out_dim {
+                let tile = row / 256u64
+                let within = row % 256u64
+                for g in 0..groups {
+                    let param = (tile * groups + g) * 256u64 + within
+                    let scale = q4_bf16_to_f32(got_s[param])
+                    let bias_bits = got_b[param]
+                    let bias = q4_bf16_to_f32(bias_bits)
+                    let bound = 0.65f32 * scale + 0.01f32 * bias.abs() + 0.00001f32
+                    for j in 0..64u64 {
+                        let k = g * 64u64 + j
+                        let orig = q4_bf16_to_f32(source[row * in_dim + k])
+                        let byte = got_w[((tile * groups + g) * 256u64 + within) * 32u64 + j / 2u64]
+                        let q = if j % 2u64 == 0u64 {
+                            (byte.to_u32() & 15u32).to_f32()
+                        } else {
+                            (byte.to_u32() >> 4u32).to_f32()
+                        }
+                        let err = (q * scale + bias - orig).abs()
+                        if err > max_deq {
+                            max_deq = err
+                        }
+                        assert err <= bound
+                    }
+                }
+            }
+            assert max_deq < 0.2f32
+
+            let w_deq = q4_cpu_dequant(got_w, got_s, got_b, out_dim, in_dim)
+            let want_y = q4_cpu_project(x, w_deq, batch, out_dim, in_dim)
+            let got_y = q4_read_f32s(by, batch * out_dim)?
+            let max_abs = 0.0f32
+            let max_rel = 0.0f32
+            for i in 0..want_y.len() {
+                let err = (got_y[i] - want_y[i]).abs()
+                if err > max_abs {
+                    max_abs = err
+                }
+                let denom = want_y[i].abs()
+                if denom > 1.0f32 {
+                    let rel = err / denom
+                    if rel > max_rel {
+                        max_rel = rel
+                    }
+                }
+                assert err <= 0.0005f32 * (1.0f32 + want_y[i].abs())
+            }
+            assert max_abs < 0.02f32
+            assert max_rel < 0.002f32
+        }
+    }
+}
+
+test "q4 activation cast rounds BF16 ties to even and zeros padded rows" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+
+        let in_dim = 192u64
+        let padded = 16u64
+        let batches: [u64; 2] = [4, 11]
+        for bi in 0..2u64 {
+            let batch = batches[bi]
+            let total = batch * in_dim
+            let x = q4_random_f32(total, 912 + bi)
+            // Special values: signed zeros, exact BF16 ties, overflow and subnormal.
+            x[0] = 0.0f32
+            x[1] = std.f32.from_bits(0x80000000u32)
+            x[2] = 1.0f32 + 0.00390625f32
+            x[3] = 1.0f32 + 0.01171875f32
+            x[4] = -1.0f32 - 0.00390625f32
+            x[5] = -1.0f32 - 0.01171875f32
+            x[6] = 3.38953139e38f32
+            x[7] = 1.0e-40f32
+            let bx = dev.new_buffer(total * 4)?
+            defer bx.close()
+            let by = dev.new_buffer(padded * in_dim * 2)?
+            defer by.close()
+            bx.write_f32(0, x)?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            ops.cast_activation(enc, bx, by, in_dim, batch)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let bits = q4_read_u16s(by, padded * in_dim)?
+            for row in 0..padded {
+                for col in 0..in_dim {
+                    let got = bits[row * in_dim + col]
+                    let want = if row < batch {
+                        q4_f32_to_bf16_bits(x[row * in_dim + col])
+                    } else {
+                        0u16
+                    }
+                    assert got == want
+                }
+            }
+        }
+    }
+}
+
+test "q4 API rejects invalid shapes, batches, and undersized buffers" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+
+        // Helpers for validation fail before dispatch, leaving encoder usable.
+        let out_dim = 256u64
+        let in_dim = 64u64
+        let batch = 4u64
+        let bsrc = dev.new_buffer(out_dim * in_dim * 2)?
+        defer bsrc.close()
+        let bw = dev.new_buffer(out_dim * in_dim / 2)?
+        defer bw.close()
+        let bs = dev.new_buffer(out_dim * 2)?
+        defer bs.close()
+        let bb = dev.new_buffer(out_dim * 2)?
+        defer bb.close()
+        let bx = dev.new_buffer(batch * in_dim * 4)?
+        defer bx.close()
+        let bxp = dev.new_buffer(16u64 * in_dim * 2)?
+        defer bxp.close()
+        let by = dev.new_buffer(batch * out_dim * 4)?
+        defer by.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+
+        let small_w = dev.new_buffer(out_dim * in_dim / 2 - 1u64)?
+        defer small_w.close()
+        let small_s = dev.new_buffer(out_dim * 2 - 1u64)?
+        defer small_s.close()
+        let small_a = dev.new_buffer(8u64 * in_dim * 2)?
+        defer small_a.close()
+        let small_y = dev.new_buffer(batch * out_dim * 4 - 1u64)?
+        defer small_y.close()
+
+        assert try { ops.pack(enc, bsrc, bw, bs, bb, 255u64, in_dim)?; false } catch { metal.Error { message } => message.contains("multiple of 256") }
+        assert try { ops.pack(enc, bsrc, bw, bs, bb, out_dim, 63u64)?; false } catch { metal.Error { message } => message.contains("multiple of 64") }
+        assert try { ops.pack(enc, bsrc, bw, bs, bb, 0u64, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4") }
+        assert try { ops.pack(enc, bsrc, small_w, bs, bb, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 weights") }
+        assert try { ops.pack(enc, bsrc, bw, small_s, bb, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 scales") }
+        assert try { ops.pack(enc, bsrc, bw, bs, small_s, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 biases") }
+        assert try { ops.pack(enc, small_a, bw, bs, bb, out_dim, 128u64)?; false } catch { metal.Error { message } => message.contains("Q4 source") }
+        assert try { ops.cast_activation(enc, bx, small_a, in_dim, batch)?; false } catch { metal.Error { message } => message.contains("activation output") }
+        assert try { ops.cast_activation(enc, bx, bxp, in_dim, 0u64)?; false } catch { metal.Error { message } => message.contains("batch") }
+        assert try { ops.cast_activation(enc, bx, bxp, in_dim, 17u64)?; false } catch { metal.Error { message } => message.contains("batch") }
+        assert try { ops.cast_activation(enc, bx, bxp, 63u64, batch)?; false } catch { metal.Error { message } => message.contains("multiple of 64") }
+        assert try { ops.project(enc, small_a, bw, bs, bb, by, batch, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 activation") }
+        assert try { ops.project(enc, bxp, small_w, bs, bb, by, batch, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 weights") }
+        assert try { ops.project(enc, bxp, bw, small_s, bs, bb, batch, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 scales") }
+        assert try { ops.project(enc, bxp, bw, bs, small_s, bb, batch, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 biases") }
+        assert try { ops.project(enc, bxp, bw, bs, bb, small_y, batch, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("Q4 output") }
+        assert try { ops.project(enc, bxp, bw, bs, bb, by, 0u64, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("batch") }
+        assert try { ops.project(enc, bxp, bw, bs, bb, by, 17u64, out_dim, in_dim)?; false } catch { metal.Error { message } => message.contains("batch") }
+        assert try { ops.project(enc, bxp, bw, bs, bb, by, batch, 256u64, 32u64)?; false } catch { metal.Error { message } => message.contains("multiple of 64") }
+        assert try { q4_weight_bytes(4294967296u64, 64u64)?; false } catch { metal.Error { message } => message.contains("indexing") }
+        assert try { q4_weight_bytes(256u64, 4294967296u64)?; false } catch { metal.Error { message } => message.contains("indexing") }
+        assert try { q4_param_bytes(256u64, 0u64)?; false } catch { metal.Error { message } => message.contains("Q4") }
+
+        // A valid encode still succeeds after all rejected calls.
+        ops.pack(enc, bsrc, bw, bs, bb, out_dim, in_dim)?
+        ops.cast_activation(enc, bx, bxp, in_dim, batch)?
+        ops.project(enc, bxp, bw, bs, bb, by, batch, out_dim, in_dim)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+}
+
+test "q4 projection leaves output rows beyond batch untouched" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+
+        let out_dim = 256u64
+        let in_dim = 64u64
+        let batch = 7u64
+        let source = Vec.with_capacity<u16>(out_dim * in_dim)
+        for _ in 0..(out_dim * in_dim) {
+            source.push(q4_f32_to_bf16_bits(0.0f32))
+        }
+        let x = Vec.with_capacity<f32>(batch * in_dim)
+        for _ in 0..(batch * in_dim) {
+            x.push(1.0f32)
+        }
+        let sentinel = 12345.0f32
+        let sentinel_rows = 17u64
+        let all = Vec.with_capacity<f32>(sentinel_rows * out_dim)
+        for _ in 0..(sentinel_rows * out_dim) {
+            all.push(sentinel)
+        }
+        let bsrc = dev.new_buffer(out_dim * in_dim * 2)?
+        defer bsrc.close()
+        let bw = dev.new_buffer(out_dim * in_dim / 2)?
+        defer bw.close()
+        let bs = dev.new_buffer(out_dim * 2)?
+        defer bs.close()
+        let bb = dev.new_buffer(out_dim * 2)?
+        defer bb.close()
+        let bx = dev.new_buffer(batch * in_dim * 4)?
+        defer bx.close()
+        let bxp = dev.new_buffer(16u64 * in_dim * 2)?
+        defer bxp.close()
+        let by = dev.new_buffer(sentinel_rows * out_dim * 4)?
+        defer by.close()
+        bsrc.write_u16(0, source)?
+        bx.write_f32(0, x)?
+        by.write_f32(0, all)?
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        ops.pack(enc, bsrc, bw, bs, bb, out_dim, in_dim)?
+        ops.cast_activation(enc, bx, bxp, in_dim, batch)?
+        ops.project(enc, bxp, bw, bs, bb, by, batch, out_dim, in_dim)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let got = q4_read_f32s(by, sentinel_rows * out_dim)?
+        for i in 0..(batch * out_dim) {
+            assert got[i] == 0.0f32
+        }
+        for row in 0..sentinel_rows {
+            if row >= batch {
+                for col in 0..out_dim {
+                    assert got[row * out_dim + col] == sentinel
+                }
+            }
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn q4_encode_no_alloc(enc: metal.Encoder, q: Q4, src: metal.Buffer, w: metal.Buffer, s: metal.Buffer, b: metal.Buffer, x: metal.Buffer, xp: metal.Buffer, y: metal.Buffer) needs { metal.MetalSys } fails { metal.Error } {
+    q.pack(enc, src, w, s, b, 256u64, 64u64)?
+    q.cast_activation(enc, x, xp, 64u64, 4u64)?
+    q.project(enc, xp, w, s, b, y, 4u64, 256u64, 64u64)?
+}
+
+test "q4 successful encode path does not allocate Blood heap" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Q4.new(dev)?
+        defer ops.close()
+        let bsrc = dev.new_buffer(256u64 * 64u64 * 2)?
+        defer bsrc.close()
+        let bw = dev.new_buffer(256u64 * 64u64 / 2)?
+        defer bw.close()
+        let bs = dev.new_buffer(256u64 * 2)?
+        defer bs.close()
+        let bb = dev.new_buffer(256u64 * 2)?
+        defer bb.close()
+        let bx = dev.new_buffer(4u64 * 64u64 * 4)?
+        defer bx.close()
+        let bxp = dev.new_buffer(16u64 * 64u64 * 2)?
+        defer bxp.close()
+        let by = dev.new_buffer(4u64 * 256u64 * 4)?
+        defer by.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        q4_encode_no_alloc(enc, ops, bsrc, bw, bs, bb, bx, bxp, by)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+}

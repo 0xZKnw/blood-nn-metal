@@ -1,0 +1,701 @@
+namespace q4bench
+
+// Control kernel copied verbatim from trellis-blood lfm3/draft_compact.blood
+// (the current blood-nn-metal-world draft Q4 baseline) for paired timings.
+const COMPACT_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+// 64 input columns per group: eight packed words and one (scale, min) pair.
+kernel void compact_pack(device const ushort *w [[buffer(0)]],
+                         device uint *out [[buffer(1)]],
+                         constant uint2 &params [[buffer(2)]],
+                         uint gid [[thread_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    uint g = gid / 32;
+    if (g >= params.x) return;
+    ushort2 bits = reinterpret_cast<device const ushort2 *>(w)[gid];
+    float2 x = params.y ? float2(as_type<half2>(bits)) : as_type<float2>(uint2(bits) << 16);
+    float lo = simd_min(min(x.x,x.y)), hi = simd_max(max(x.x,x.y));
+    float scale = (hi - lo) / 15.f;
+    uint2 q = uint2(clamp(rint((x - lo) / max(scale,1.e-20f)), 0.f, 15.f));
+    uint pair = (q.x | (q.y << 4)) << (8 * (lane & 3));
+    pair |= simd_shuffle_xor(pair,1);
+    pair |= simd_shuffle_xor(pair,2);
+    if ((lane & 3) == 0) out[gid / 4] = pair;
+    if (lane == 0) out[params.x * 8 + g] = as_type<uint>(half2(scale,lo));
+}
+
+template<uint B, uint C, bool EXACT>
+inline void compact_mul(device const float4 *x, device const uint *w, device float *y,
+                        constant uint4 &p, uint2 group, uint lane, uint sg) {
+    uint base_col = (group.x * 8 + sg) * C;
+    uint first = group.y * B;
+    uint words = p.x / 8;
+    device const half2 *meta = reinterpret_cast<device const half2 *>(w + p.y * words);
+    float sums[C][B] = {};
+    for (uint j = lane; j < words; j += 32) {
+        float4 xa[B];
+        float4 xb[B];
+        #pragma unroll
+        for (uint r = 0; r < B; ++r) {
+            uint row = EXACT ? (first + r) : min(first + r, p.z - 1);
+            uint idx = ((row + p.w) * words + j) * 2;
+            xa[r] = x[idx];
+            xb[r] = x[idx + 1];
+        }
+        #pragma unroll
+        for (uint c = 0; c < C; ++c) {
+            uint start = (base_col + c) * words;
+            uint v = w[start + j];
+            half2 ab = meta[(start + j) / 8];
+            uint4 shift = uint4(0,4,8,12);
+            float4 a = float4((uint4(v) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            float4 b = float4((uint4(v >> 16) >> shift) & 15u) * float(ab.x) + float(ab.y);
+            #pragma unroll
+            for (uint r = 0; r < B; ++r) {
+                sums[c][r] += dot(a, xa[r]) + dot(b, xb[r]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint c = 0; c < C; ++c) {
+        uint col = base_col + c;
+        #pragma unroll
+        for (uint r = 0; r < B; ++r) {
+            float dotprod = simd_sum(sums[c][r]);
+            if (lane == 0 && first + r < p.z) y[(first + r) * p.y + col] = dotprod;
+        }
+    }
+}
+kernel void compact_rows(device const float4 *x [[buffer(0)]],
+                         device const uint *w [[buffer(1)]],
+                         device float *y [[buffer(2)]],
+                         constant uint4 &p [[buffer(3)]],
+                         uint2 group [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    if (p.z == 1) compact_mul<1, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 2) compact_mul<2, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 3) compact_mul<3, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 4) compact_mul<4, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 5) compact_mul<5, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 6) compact_mul<6, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 7) compact_mul<7, 2, true>(x,w,y,p,group,lane,sg);
+    else if (p.z == 8) compact_mul<8, 2, true>(x,w,y,p,group,lane,sg);
+    else compact_mul<8, 1, false>(x,w,y,p,group,lane,sg);
+}
+"""
+
+const BENCH_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+struct FillShape {
+    uint words;
+    uint value;
+    uint stride;
+};
+kernel void fill_words(device uint* out [[buffer(0)]],
+                       constant FillShape& p [[buffer(1)]],
+                       uint gid [[thread_position_in_grid]]) {
+    for (uint i = gid; i < p.words; i += p.stride) {
+        out[i] = p.value;
+    }
+}
+struct StreamShape {
+    uint words;
+    uint stride;
+};
+kernel void stream_read(device const uint4* x [[buffer(0)]],
+                        device uint* sink [[buffer(1)]],
+                        constant StreamShape& p [[buffer(2)]],
+                        uint gid [[thread_position_in_grid]]) {
+    uint4 acc = uint4(0);
+    for (uint i = gid; i < p.words; i += p.stride) {
+        acc ^= x[i];
+    }
+    if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0xdeadbeefu) {
+        sink[0] = acc.x;
+    }
+}
+"""
+
+priv fn bf16_to_f32(bits: u16) -> f32 {
+    std.f32.from_bits(bits.to_u32() << 16u32)
+}
+
+priv fn f32_to_bf16_bits(value: f32) -> u16 {
+    let bits = value.to_bits()
+    if (bits & 0x7f800000u32) == 0x7f800000u32 {
+        if (bits & 0x007fffffu32) != 0u32 {
+            return ((bits >> 16u32) | 0x0040u32).to_u16()
+        }
+        return (bits >> 16u32).to_u16()
+    }
+    let rounded = bits + 0x00007fffu32 + ((bits >> 16u32) & 1u32)
+    (rounded >> 16u32).to_u16()
+}
+
+priv fn rand_u32(i: u64, seed: u64) -> u32 {
+    let h = (i * 2654435761u64 + seed * 40503u64) & 0xffffffffu64
+    let x = h ^ (h >> 13u64)
+    let y = (x * 1274126177u64) & 0xffffffffu64
+    (y ^ (y >> 16u64)).to_u32()
+}
+
+priv fn random_bf16(n: u64, seed: u64, amp: f32) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(n)
+    for i in 0..n {
+        let u = (rand_u32(i, seed) >> 8u32).to_f32() / 16777216.0f32
+        let v = (u * 2.0f32 - 1.0f32) * amp
+        out.push(f32_to_bf16_bits(v))
+    }
+    out
+}
+
+priv fn random_f32(n: u64, seed: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        let u = (rand_u32(i, seed) >> 8u32).to_f32() / 16777216.0f32
+        out.push(u * 2.0f32 - 1.0f32)
+    }
+    out
+}
+
+priv fn rint_clamp(raw: f32) -> u32 {
+    if raw <= 0.0f32 {
+        return 0u32
+    }
+    if raw >= 15.0f32 {
+        return 15u32
+    }
+    let r64 = raw.to_f64()
+    let floor = std.f64.floor(r64)
+    let frac = r64 - floor
+    let mut_r = floor
+    if frac > 0.5f64 || (frac == 0.5f64 && (floor.to_i64() % 2i64) != 0i64) {
+        mut_r = floor + 1.0f64
+    }
+    if mut_r < 0.0f64 {
+        mut_r = 0.0f64
+    }
+    if mut_r > 15.0f64 {
+        mut_r = 15.0f64
+    }
+    mut_r.to_u32()
+}
+
+priv fn cpu_pack(source: [u16], out_dim: u64, in_dim: u64) -> (Vec<u8>, Vec<u16>, Vec<u16>) {
+    let groups = in_dim / 64u64
+    let weights = Vec.with_capacity<u8>(out_dim * in_dim / 2u64)
+    let scales = Vec.with_capacity<u16>(out_dim * groups)
+    let biases = Vec.with_capacity<u16>(out_dim * groups)
+    for tile in 0..out_dim / 256u64 {
+        for g in 0..groups {
+            for within in 0..256u64 {
+                let row = tile * 256u64 + within
+                let mut_lo = 0.0f32
+                let mut_hi = 0.0f32
+                for j in 0..64u64 {
+                    let v = bf16_to_f32(source[row * in_dim + g * 64u64 + j])
+                    if j == 0u64 || v < mut_lo {
+                        mut_lo = v
+                    }
+                    if j == 0u64 || v > mut_hi {
+                        mut_hi = v
+                    }
+                }
+                let bias_bits = f32_to_bf16_bits(mut_lo)
+                let bias = bf16_to_f32(bias_bits)
+                let range0 = mut_hi - bias
+                let range = if range0 < 0.0f32 { 0.0f32 } else { range0 }
+                let scale_bits = f32_to_bf16_bits(range / 15.0f32)
+                let scale = bf16_to_f32(scale_bits)
+                scales.push(scale_bits)
+                biases.push(bias_bits)
+                for pair in 0..32u64 {
+                    let qs = [0u32; 2]
+                    for e in 0..2u64 {
+                        let v = bf16_to_f32(source[row * in_dim + g * 64u64 + pair * 2u64 + e])
+                        qs[e] = if scale > 0.0f32 { rint_clamp((v - bias) / scale) } else { 0u32 }
+                    }
+                    weights.push((qs[0] | (qs[1] << 4u32)).to_u8())
+                }
+            }
+        }
+    }
+    (weights, scales, biases)
+}
+
+priv fn cpu_dequant(weights: [u8], scales: [u16], biases: [u16], out_dim: u64, in_dim: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(out_dim * in_dim)
+    let groups = in_dim / 64u64
+    for row in 0..out_dim {
+        let tile = row / 256u64
+        let within = row % 256u64
+        for k in 0..in_dim {
+            let g = k / 64u64
+            let inner = k % 64u64
+            let param = (tile * groups + g) * 256u64 + within
+            let byte = weights[((tile * groups + g) * 256u64 + within) * 32u64 + inner / 2u64]
+            let q = if inner % 2u64 == 0u64 {
+                (byte.to_u32() & 15u32).to_f32()
+            } else {
+                (byte.to_u32() >> 4u32).to_f32()
+            }
+            out.push(q * bf16_to_f32(scales[param]) + bf16_to_f32(biases[param]))
+        }
+    }
+    out
+}
+
+priv fn cpu_project(x: [f32], w_deq: [f32], batch: u64, out_dim: u64, in_dim: u64) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(batch * out_dim)
+    for m in 0..batch {
+        for n in 0..out_dim {
+            let sum = 0.0f64
+            for k in 0..in_dim {
+                let xv = bf16_to_f32(f32_to_bf16_bits(x[m * in_dim + k])).to_f64()
+                sum += xv * w_deq[n * in_dim + k].to_f64()
+            }
+            out.push(sum.to_f32())
+        }
+    }
+    out
+}
+
+priv fn read_u8s(buf: metal.Buffer, n: u64) -> Vec<u8> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<u8>(n)
+    for _ in 0..n {
+        out.push(0u8)
+    }
+    buf.read(0, mut out)?
+    out
+}
+
+priv fn read_u16s(buf: metal.Buffer, n: u64) -> Vec<u16> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<u16>(n)
+    for _ in 0..n {
+        out.push(0u16)
+    }
+    buf.read_u16(0, mut out)?
+    out
+}
+
+priv fn read_f32s(buf: metal.Buffer, n: u64) -> Vec<f32> needs { metal.MetalSys } fails { metal.Error } {
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        out.push(0.0f32)
+    }
+    buf.read_f32(0, mut out)?
+    out
+}
+
+priv fn fill_words(enc: metal.Encoder, pipe: metal.Pipeline, buf: metal.Buffer, offset: u64, words: u64, value: u32) needs { metal.MetalSys } fails { metal.Error } {
+    if words == 0u64 {
+        return
+    }
+    let tgs = if words < 1048576u64 { (words + 255u64) / 256u64 } else { 4096u64 }
+    let stride = tgs * 256u64
+    let params: [u32; 3] = [words.to_u32(), value, stride.to_u32()]
+    enc.set_pipeline(pipe)?
+    enc.set_buffer(0, buf, offset)?
+    enc.set_u32s(1, params)?
+    enc.dispatch(tgs, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+priv fn measure_read_bandwidth(dev: metal.Device, queue: metal.Queue, fill_pipe: metal.Pipeline, stream_pipe: metal.Pipeline) -> f64 needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let bytes = 512u64 * 1024u64 * 1024u64
+    let buf = dev.new_buffer(bytes)?
+    defer buf.close()
+    let sink = dev.new_buffer(4)?
+    defer sink.close()
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let enc0 = cb0.compute_encoder()?
+    defer enc0.close()
+    fill_words(enc0, fill_pipe, buf, 0, bytes / 4u64, 0x12345678u32)?
+    enc0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    let repeat = 8u64
+    let tgs = 256u64
+    let stride = tgs * 256u64
+    let params: [u32; 2] = [(bytes / 16u64).to_u32(), stride.to_u32()]
+    // Ramp the GPU clocks before sampling the streaming ceiling.
+    let cbw = queue.new_command_buffer()?
+    defer cbw.close()
+    let encw = cbw.compute_encoder()?
+    defer encw.close()
+    encw.set_pipeline(stream_pipe)?
+    encw.set_buffer(0, buf, 0)?
+    encw.set_buffer(1, sink, 0)?
+    encw.set_u32s(2, params)?
+    for _ in 0..16u64 {
+        encw.dispatch(tgs, 1, 1, 256, 1, 1)?
+    }
+    encw.end()?
+    cbw.commit()?
+    cbw.wait()?
+    let samples = Vec.with_capacity<u64>(5)
+    for _ in 0..5u64 {
+        let cb = queue.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        enc.set_pipeline(stream_pipe)?
+        enc.set_buffer(0, buf, 0)?
+        enc.set_buffer(1, sink, 0)?
+        enc.set_u32s(2, params)?
+        for _ in 0..repeat {
+            enc.dispatch(tgs, 1, 1, 256, 1, 1)?
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        let ns = cb.gpu_time_ns()
+        if ns > 0u64 {
+            samples.push(ns)
+        }
+    }
+    samples.sort()
+    let median_ns = samples[samples.len() / 2u64]
+    let best_ns = samples[0]
+    let median_gbs = (bytes * repeat).to_f64() / median_ns.to_f64()
+    let best_gbs = (bytes * repeat).to_f64() / best_ns.to_f64()
+    std.sys.Stdio.eprintln("stream_read 512 MiB x $repeat: median $median_gbs GB/s, peak $best_gbs GB/s over ${samples.len()} samples")
+    best_gbs
+}
+
+priv fn accuracy_report(dev: metal.Device, queue: metal.Queue, q: nn_metal.Q4) needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let out_dim = 512u64
+    let in_dim = 512u64
+    let batch = 16u64
+    let source = random_bf16(out_dim * in_dim, 77, 1.5f32)
+    let x = random_f32(batch * in_dim, 78)
+    let (want_w, want_s, want_b) = cpu_pack(source, out_dim, in_dim)
+
+    let bsrc = dev.new_buffer(out_dim * in_dim * 2)?
+    defer bsrc.close()
+    let bw = dev.new_buffer(nn_metal.q4_weight_bytes(out_dim, in_dim)?)?
+    defer bw.close()
+    let bs = dev.new_buffer(nn_metal.q4_param_bytes(out_dim, in_dim)?)?
+    defer bs.close()
+    let bb = dev.new_buffer(nn_metal.q4_param_bytes(out_dim, in_dim)?)?
+    defer bb.close()
+    let bx = dev.new_buffer(batch * in_dim * 4)?
+    defer bx.close()
+    let padded = 16u64
+    let bxp = dev.new_buffer(padded * in_dim * 2)?
+    defer bxp.close()
+    let by = dev.new_buffer(batch * out_dim * 4)?
+    defer by.close()
+    bsrc.write_u16(0, source)?
+    bx.write_f32(0, x)?
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    q.pack(enc, bsrc, bw, bs, bb, out_dim, in_dim)?
+    q.cast_activation(enc, bx, bxp, in_dim, batch)?
+    q.project(enc, bxp, bw, bs, bb, by, batch, out_dim, in_dim)?
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+
+    let got_w = read_u8s(bw, want_w.len())?
+    let got_s = read_u16s(bs, want_s.len())?
+    let got_b = read_u16s(bb, want_b.len())?
+    let mut_pack_diff = 0u64
+    for i in 0..want_w.len() {
+        if got_w[i] != want_w[i] { mut_pack_diff += 1u64 }
+    }
+    for i in 0..want_s.len() {
+        if got_s[i] != want_s[i] { mut_pack_diff += 1u64 }
+        if got_b[i] != want_b[i] { mut_pack_diff += 1u64 }
+    }
+    let groups = in_dim / 64u64
+    let mut_sum_deq = 0.0f64
+    let mut_max_deq = 0.0f64
+    for row in 0..out_dim {
+        let tile = row / 256u64
+        let within = row % 256u64
+        for g in 0..groups {
+            let param = (tile * groups + g) * 256u64 + within
+            let scale = bf16_to_f32(got_s[param])
+            let bias = bf16_to_f32(got_b[param])
+            for j in 0..64u64 {
+                let k = g * 64u64 + j
+                let orig = bf16_to_f32(source[row * in_dim + k])
+                let byte = got_w[((tile * groups + g) * 256u64 + within) * 32u64 + j / 2u64]
+                let qq = if j % 2u64 == 0u64 {
+                    (byte.to_u32() & 15u32).to_f32()
+                } else {
+                    (byte.to_u32() >> 4u32).to_f32()
+                }
+                let e = (qq * scale + bias - orig).to_f64().abs()
+                mut_sum_deq += e
+                if e > mut_max_deq { mut_max_deq = e }
+            }
+        }
+    }
+    let mean_deq = mut_sum_deq / (out_dim * in_dim).to_f64()
+    let w_deq = cpu_dequant(got_w, got_s, got_b, out_dim, in_dim)
+    let want_y = cpu_project(x, w_deq, batch, out_dim, in_dim)
+    let got_y = read_f32s(by, batch * out_dim)?
+    let mut_max_abs = 0.0f64
+    let mut_max_rel = 0.0f64
+    let mut_sum_sq = 0.0f64
+    let mut_max_bf16_baseline = 0.0f64
+    for i in 0..want_y.len() {
+        let ref = want_y[i].to_f64()
+        let err = (got_y[i].to_f64() - ref).abs()
+        if err > mut_max_abs { mut_max_abs = err }
+        mut_sum_sq += err * err
+        let denom = if ref.abs() > 1.0f64 { ref.abs() } else { 1.0f64 }
+        let rel = err / denom
+        if rel > mut_max_rel { mut_max_rel = rel }
+        let rounded = bf16_to_f32(f32_to_bf16_bits(want_y[i])).to_f64()
+        let be = (rounded - ref).abs()
+        if be > mut_max_bf16_baseline { mut_max_bf16_baseline = be }
+    }
+    let rms = std.f64.sqrt(mut_sum_sq / want_y.len().to_f64())
+    std.sys.Stdio.eprintln("accuracy 512x512 batch16: pack_diff_bits=$mut_pack_diff dequant_max_abs=$mut_max_deq dequant_mean_abs=$mean_deq out_max_abs=$mut_max_abs out_rms=$rms out_max_rel=$mut_max_rel bf16_round_max_abs=$mut_max_bf16_baseline")
+}
+
+priv fn measure_mpp(queue: metal.Queue, ops: nn_metal.Q4, xp: metal.Buffer, bw: metal.Buffer, bs: metal.Buffer, bb: metal.Buffer, y: metal.Buffer, batch: u64, out_dim: u64, in_dim: u64, repeat: u64) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    for _ in 0..repeat {
+        ops.project(enc, xp, bw, bs, bb, y, batch, out_dim, in_dim)?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let gpu = cb.gpu_time_ns()
+    if gpu == 0u64 {
+        fail metal.Error { message: "missing GPU timestamp" }
+    }
+    gpu
+}
+
+priv fn measure_compact(queue: metal.Queue, rows: metal.Pipeline, x: metal.Buffer, w: metal.Buffer, y: metal.Buffer, batch: u64, out_dim: u64, in_dim: u64, repeat: u64) -> u64 needs { metal.MetalSys } fails { metal.Error } {
+    let cb = queue.new_command_buffer()?
+    defer cb.close()
+    let enc = cb.compute_encoder()?
+    defer enc.close()
+    let params: [u32; 4] = [in_dim.to_u32(), out_dim.to_u32(), batch.to_u32(), 0u32]
+    let tile = if batch <= 8u64 { batch } else { 8u64 }
+    let groups = (batch + tile - 1u64) / tile
+    let ccols = if batch <= 8u64 { 2u64 } else { 1u64 }
+    enc.set_pipeline(rows)?
+    enc.set_buffers(0, [x.at(0), w.at(0), y.at(0)])?
+    enc.set_u32s(3, params)?
+    for _ in 0..repeat {
+        enc.dispatch(out_dim / (8u64 * ccols), groups, 1, 256, 1, 1)?
+        enc.memory_barrier(.Buffers)?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    let gpu = cb.gpu_time_ns()
+    if gpu == 0u64 {
+        fail metal.Error { message: "missing GPU timestamp" }
+    }
+    gpu
+}
+
+priv fn bench_case(dev: metal.Device, queue: metal.Queue, ops: nn_metal.Q4, compact_rows: metal.Pipeline, fill_pipe: metal.Pipeline, out_dim: u64, in_dim: u64, batch: u64, peak_gbs: f64) needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let wbytes = out_dim * in_dim / 2u64
+    let pbytes = out_dim * (in_dim / 64u64) * 2u64
+    let cwbytes = out_dim * in_dim * 9u64 / 16u64
+    let padded = 16u64
+    let mpp_weight = nn_metal.q4_weight_bytes(out_dim, in_dim)?
+
+    let bw = dev.new_buffer(mpp_weight)?
+    defer bw.close()
+    let bs = dev.new_buffer(pbytes)?
+    defer bs.close()
+    let bb = dev.new_buffer(pbytes)?
+    defer bb.close()
+    let bcw = dev.new_buffer(cwbytes)?
+    defer bcw.close()
+    let bx = dev.new_buffer(batch * in_dim * 4u64)?
+    defer bx.close()
+    let bxp = dev.new_buffer(padded * in_dim * 2u64)?
+    defer bxp.close()
+    let bym = dev.new_buffer(batch * out_dim * 4u64)?
+    defer bym.close()
+    let byc = dev.new_buffer(batch * out_dim * 4u64)?
+    defer byc.close()
+
+    // Fill MPP weights (nibble 5), BF16 scales 1.0, BF16 biases 0.0, and
+    // compact layout (nibble 5, half2(0.0625, 0.0)). Both are finite and
+    // deterministic, with identical byte counts.
+    let cb0 = queue.new_command_buffer()?
+    defer cb0.close()
+    let enc0 = cb0.compute_encoder()?
+    defer enc0.close()
+    fill_words(enc0, fill_pipe, bw, 0, wbytes / 4u64, 0x55555555u32)?
+    fill_words(enc0, fill_pipe, bs, 0, pbytes / 4u64, 0x3f803f80u32)?
+    fill_words(enc0, fill_pipe, bb, 0, pbytes / 4u64, 0x00000000u32)?
+    fill_words(enc0, fill_pipe, bcw, 0, wbytes / 4u64, 0x55555555u32)?
+    fill_words(enc0, fill_pipe, bcw, wbytes, pbytes / 4u64, 0x00002c00u32)?
+    enc0.end()?
+    cb0.commit()?
+    cb0.wait()?
+
+    let xvals = Vec.with_capacity<f32>(batch * in_dim)
+    for _ in 0..(batch * in_dim) {
+        xvals.push(1.0f32)
+    }
+    bx.write_f32(0, xvals)?
+
+    // Cast activation once (not part of projection timing).
+    let cbc = queue.new_command_buffer()?
+    defer cbc.close()
+    let encc = cbc.compute_encoder()?
+    defer encc.close()
+    ops.cast_activation(encc, bx, bxp, in_dim, batch)?
+    encc.end()?
+    cbc.commit()?
+    cbc.wait()?
+
+    // Sanity check: MPP y = 5 * in_dim, compact y = 0.3125 * in_dim.
+    let cbv = queue.new_command_buffer()?
+    defer cbv.close()
+    let encv = cbv.compute_encoder()?
+    defer encv.close()
+    ops.project(encv, bxp, bw, bs, bb, bym, batch, out_dim, in_dim)?
+    let params: [u32; 4] = [in_dim.to_u32(), out_dim.to_u32(), batch.to_u32(), 0u32]
+    let tile = if batch <= 8u64 { batch } else { 8u64 }
+    let groups = (batch + tile - 1u64) / tile
+    let ccols = if batch <= 8u64 { 2u64 } else { 1u64 }
+    encv.set_pipeline(compact_rows)?
+    encv.set_buffers(0, [bx.at(0), bcw.at(0), byc.at(0)])?
+    encv.set_u32s(3, params)?
+    encv.dispatch(out_dim / (8u64 * ccols), groups, 1, 256, 1, 1)?
+    encv.memory_barrier(.Buffers)?
+    encv.end()?
+    cbv.commit()?
+    cbv.wait()?
+    let mcheck = read_f32s(bym, 1)?
+    let ccheck = read_f32s(byc, 1)?
+    let want_m = (5.0f32 * in_dim.to_f32())
+    let want_c = (0.3125f32 * in_dim.to_f32())
+    if (mcheck[0] - want_m).abs() > want_m.abs() * 0.0001f32 + 0.01f32 {
+        fail metal.Error { message: "MPP sanity mismatch: ${mcheck[0]} vs $want_m" }
+    }
+    if (ccheck[0] - want_c).abs() > want_c.abs() * 0.0001f32 + 0.01f32 {
+        fail metal.Error { message: "compact sanity mismatch: ${ccheck[0]} vs $want_c" }
+    }
+
+    let compact_blocks = (batch + 7u64) / 8u64
+    let storage_bytes = wbytes + 2u64 * pbytes
+    let mpp_traffic = storage_bytes + padded * in_dim * 2u64 + batch * out_dim * 4u64
+    let compact_traffic = compact_blocks * storage_bytes + batch * in_dim * 4u64 + batch * out_dim * 4u64
+    let repeat = if wbytes < 2_000_000u64 {
+        64u64
+    } else if wbytes < 16_000_000u64 {
+        32u64
+    } else if wbytes < 64_000_000u64 {
+        8u64
+    } else {
+        4u64
+    }
+    let warm = 3u64
+    let samples = 9u64
+    let mpp_times = Vec.with_capacity<u64>(samples)
+    let compact_times = Vec.with_capacity<u64>(samples)
+    for round in 0..(warm + samples) {
+        if round % 2u64 == 0u64 {
+            let tm = measure_mpp(queue, ops, bxp, bw, bs, bb, bym, batch, out_dim, in_dim, repeat)?
+            let tc = measure_compact(queue, compact_rows, bx, bcw, byc, batch, out_dim, in_dim, repeat)?
+            if round >= warm {
+                mpp_times.push(tm / repeat)
+                compact_times.push(tc / repeat)
+            }
+        } else {
+            let tc = measure_compact(queue, compact_rows, bx, bcw, byc, batch, out_dim, in_dim, repeat)?
+            let tm = measure_mpp(queue, ops, bxp, bw, bs, bb, bym, batch, out_dim, in_dim, repeat)?
+            if round >= warm {
+                mpp_times.push(tm / repeat)
+                compact_times.push(tc / repeat)
+            }
+        }
+    }
+    mpp_times.sort()
+    compact_times.sort()
+    let mid = samples / 2u64
+    let mpp_ns = mpp_times[mid]
+    let compact_ns = compact_times[mid]
+    let speedup = compact_ns.to_f64() / mpp_ns.to_f64()
+    let realized_gbs = mpp_traffic.to_f64() / mpp_ns.to_f64()
+    let compact_gbs = compact_traffic.to_f64() / compact_ns.to_f64()
+    let ideal_ns = (mpp_traffic.to_f64() / peak_gbs)
+    let pct_peak = realized_gbs / peak_gbs * 100.0f64
+    let floor_ratio = mpp_ns.to_f64() / ideal_ns
+    std.sys.Stdio.eprintln("shape ${out_dim}x${in_dim} batch=$batch: MPP $mpp_ns ns ($realized_gbs GB/s, ${pct_peak}% peak, ${floor_ratio}x memory_floor, traffic=${mpp_traffic} B) | compact $compact_ns ns ($compact_gbs GB/s) | speedup ${speedup}x | repeat=$repeat")
+}
+
+priv fn run() needs { metal.MetalSys, std.sys.Stdio } fails { metal.Error } {
+    let dev = metal.Device.system_default()?
+    defer dev.close()
+    let queue = dev.new_queue()?
+    defer queue.close()
+    let ops = nn_metal.Q4.new(dev)?
+    defer ops.close()
+
+    let compact_lib = dev.new_library(COMPACT_MSL)?
+    defer compact_lib.close()
+    let compact_fn = compact_lib.new_function("compact_rows")?
+    defer compact_fn.close()
+    let compact_rows = dev.new_pipeline(compact_fn)?
+    defer compact_rows.close()
+
+    let bench_lib = dev.new_library(BENCH_MSL)?
+    defer bench_lib.close()
+    let fill_fn = bench_lib.new_function("fill_words")?
+    defer fill_fn.close()
+    let fill_pipe = dev.new_pipeline(fill_fn)?
+    defer fill_pipe.close()
+    let stream_fn = bench_lib.new_function("stream_read")?
+    defer stream_fn.close()
+    let stream_pipe = dev.new_pipeline(stream_fn)?
+    defer stream_pipe.close()
+
+    std.sys.Stdio.eprintln("device: ${dev.name()}")
+    accuracy_report(dev, queue, ops)?
+    let peak_gbs = measure_read_bandwidth(dev, queue, fill_pipe, stream_pipe)?
+
+    let shapes: [(u64, u64); 6] = [
+        (512, 2048),
+        (2048, 2048),
+        (6144, 2048),
+        (2048, 6144),
+        (2048, 10240),
+        (128000, 2048),
+    ]
+    for s in 0..shapes.len() {
+        let (out_dim, in_dim) = shapes[s]
+        bench_case(dev, queue, ops, compact_rows, fill_pipe, out_dim, in_dim, 4u64, peak_gbs)?
+        bench_case(dev, queue, ops, compact_rows, fill_pipe, out_dim, in_dim, 16u64, peak_gbs)?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { metal.MetalSys } {
+        try {
+            run()?
+            0u8
+        } catch {
+            metal.Error { message } => {
+                std.sys.Stdio.eprintln("q4bench: $message")
+                1u8
+            }
+        }
+    }
+}

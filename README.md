@@ -11,6 +11,7 @@ first use, so they need network access initially.
 ```sh
 make test   # blood pkg fetch && blood test nn_metal --release
 make check  # blood pkg fetch && blood check nn_metal
+make bench  # blood pkg fetch && blood build q4bench.main --release && ./q4_bench
 ```
 
 The Makefile uses `~/.blood/bin/blood` by default; set `BLOOD=/path/to/blood`
@@ -88,6 +89,69 @@ distinct and non-overlapping unless a method documents an in-place update.
   chunks and batches of one use the single-row pipeline. It requires `batch > 0`
   and checks both `batch * dim` and `batch * vocab` against 32-bit indexing.
 
+
+## Affine Q4 TensorOps projections (`Q4`)
+
+`Q4.new(dev) -> Q4` compiles four additional pipelines with fast math disabled:
+a BF16-to-affine-Q4 packer, an FP32-to-BF16 activation caster padded to 16 rows,
+and two projection kernels (`p0` sequential and `p1` depth-128 pair pipelined)
+built on MetalPerformancePrimitives TensorOps with the winning geometry
+**M=16, TileN=256, K=64, 256 threads / 8 SIMD groups, bfloat × uint4b_format →
+float**. Compilation uses Metal 4.0 language mode
+(`CompileOptions.set_language_version(.V4_0)`), `<metal_tensor>`,
+`<MetalPerformancePrimitives/MetalPerformancePrimitives.h>` and
+`mpp::tensor_ops`. `Q4.new` fails with `metal.Error` if Metal 4.0/TensorOps or
+the platform headers are unavailable (macOS 26 or newer is required by the
+Metal shim). `Q4.close(move q)` releases all four pipelines. The Q4 methods
+use the same caller-owned encoder contract as `Ops` and do not allocate host
+heap in the encode path.
+
+- `q4_weight_bytes(out_dim, in_dim) -> u64` and
+  `q4_param_bytes(out_dim, in_dim) -> u64` validate the shape and return the
+  packed weight byte size (`out * in / 2`) and the byte size of each of the
+  two BF16 parameter arrays (`out * (in / 64) * 2`).
+- `pack(q, enc, source, weights, scales, biases, out_dim, in_dim)` reads a
+  row-major BF16 weight matrix `source [out_dim, in_dim]` and writes affine Q4
+  weights and separate BF16 scales/biases. `out_dim` must be a positive
+  multiple of 256, `in_dim` a positive multiple of 64, and `out_dim * in_dim`
+  must fit `MAX_ELEMS`. Each 64-value input group computes `min`/`max` in FP32;
+  the stored BF16 bias is round-to-nearest-even `min`, the stored BF16 scale is
+  `(max - bias)/15`, and each weight is quantized with
+  `q = clamp(rint((w - bias) / scale), 0, 15)` (`q = 0` when `scale == 0`).
+  Packed weights are unsigned bytes with the even-K nibble in bits 0..3 and
+  the odd-K nibble in bits 4..7, laid out as
+  `[out_dim/256][in_dim/64][256][32]` bytes (tile, input group, row in tile,
+  32 packed bytes along the group). `scales` and `biases` are raw BF16 `u16`
+  arrays indexed `[tile][group][row in tile]`.
+- `cast_activation(q, enc, x, y, in_dim, batch)` converts row-major FP32
+  `x [batch, in_dim]` (`in_dim % 64 == 0`, `batch` 1..16) to round-to-nearest-
+  even BF16 into `y [16, in_dim]`, zeroing rows `batch..15`. The output is
+  **always padded to 16 rows**, including for `batch <= 8` (the batch≤8 → pad
+  16 trick that feeds the M=16 TensorOps geometry); `y` must hold
+  `16 * in_dim * 2` bytes.
+- `project(q, enc, activation, weights, scales, biases, output, batch,
+  out_dim, in_dim)` computes FP32 row-major
+  `output [batch, out_dim] = activation * dequant(weights)`. The activation
+  buffer is the 16-row padded BF16 output of `cast_activation`. Each output
+  column uses the affine group-64 identity
+  `sum_g ((sum_{k in g} x[k] q[k]) * scale[g] + (sum_{k in g} x[k]) * bias[g])`.
+  It uses `matmul2d_descriptor(16, 256, 64, false, true, false)` with
+  `execution_simdgroups<8>` and FP32 cooperative accumulation over 16×256
+  tiles (weight tensor `dextents{64, 256}`, strides `{1, 64}`). One dispatch
+  (`grid = out_dim / 256`, 256 threads) covers batch 1..16 and writes only
+  rows `row < batch` into the validated `batch * out_dim` FP32 output buffer;
+  rows `batch..15` of the M=16 tile are never stored. `p1` keeps two
+  cooperative partial accumulators for each pair of 64-input groups
+  (depth-128 pipelining, matching `dflash_q4_mpp.h`); `Q4.project` selects
+  `p1` when `out_dim <= 2048` (for example 512×2048, 2048×2048, 2048×6144,
+  2048×10240) and `p0` otherwise (6144×2048, 128000×2048).
+- `batch` must be 1..16 and all buffer lengths are checked before encoding;
+  `out_dim`, `in_dim`, `batch * in_dim`, `batch * out_dim`, `16 * in_dim`, and
+  `out_dim * in_dim` are validated against `MAX_ELEMS` as applicable. Source,
+  packed weights, scales, biases, activation, and output buffers must be
+  distinct and non-overlapping. Packing, activation casting, and projection
+  are one dispatch each plus a buffer memory barrier.
+
 `MAX_ELEMS` is exported as `nn_metal.MAX_ELEMS`.
 
 ## Layout, validation and limits
@@ -117,6 +181,12 @@ distinct and non-overlapping unless a method documents an in-place update.
   Batch and row methods require row-major contiguous storage and reject views
   that would exceed 32-bit element indexing. The caller is responsible for
   ordering stateful `conv`/`conv_row` calls and not pairing distinct weights.
+- Q4 pack/cast/project use the same `metal.Error` validation style; pack and
+  projection reject non-multiple-of-256 outputs, non-multiple-of-64 inputs,
+  batches outside 1..16, and undersized buffers (including activation/cast
+  buffers shorter than 16 rows) before changing encoder state. The Q4 packer
+  and projection use explicit BF16 round-to-nearest-even and `ulong` offsets;
+  projection outputs FP32 directly without a final BF16 store.
 - The API is single-token primitives plus contiguous row batches; it does not
   implement model execution, attention, quantization or checkpoint loading.
 
@@ -129,13 +199,43 @@ eps), sign-changing SwiGLU, multi-step ring convolution wrap and row offsets,
 FP16 head for aligned/unaligned widths and partial row groups, bit-for-bit
 `head_batch` parity with per-row `head` across 1/2/3/4-row, 8/16-row tiles and
 larger tiled batches with every width tail remainder, validation errors, and a
-zero-host-allocation encode path. Tests are correctness/contract tests, not
-benchmarks.
+zero-host-allocation encode path. `nn_metal/q4_tests.blood` adds GPU tests for
+the affine Q4 primitive: an exact known matrix with explicit nibble-order and
+tile/group layout byte checks, bit-exact pack comparison against an independent
+CPU packer on random BF16 weights, dequantization error bounds, FP32 projection
+comparison against a dequantized CPU reference across one/two/eight groups,
+group counts not divisible by four, multiple output tiles, both p1
+(`out_dim <= 2048`) and p0 (`out_dim > 2048`, including 2304×192) paths, and
+batches 1/3/5/7/8/9/13/16, BF16 tie-to-even activation casting with 16-row
+padding (batch 4 and 11) and tail columns, output-row sentinel bounds over
+rows `batch..16`, rejection of invalid dimensions/batches/8-row activation
+buffers, and a zero-host-allocation encode path.
+
+## Benchmark
+
+`bench/main.blood` (package `q4bench`) is a paired microbenchmark for the Q4
+projection (M=16 / TileN=256, p1 for `out_dim <= 2048` and p0 above) against
+the scalar `compact_mul` kernel used by the current draft baseline on Apple M5.
+It prepares synthetic finite weights for both layouts on the GPU, casts one
+16-row padded activation, checks output sanity, and reports the median of
+9 interleaved GPU-timestamp samples (3 warmups) for batches 4 and 16 over the
+draft shapes `512..6144/10240` and the `128000 x 2048` vocabulary head. It
+also measures a 512 MiB streaming-read memory ceiling (`stream_read`) and
+prints the realized memory traffic bandwidth and ratio to the one-pass memory
+floor (MPP reads each weight once for batch 1..16; compact_mul still uses two
+8-row blocks for batch 16). Run it with `make bench`; it shares the machine's
+GPU and is not part of `make test`.
+
 
 ## Layout
 
 - `nn_metal/package.blood` — package manifest with the pinned Metal dependency.
 - `nn_metal/nn_metal.blood` — public `Ops` API, validation and MSL kernels.
 - `nn_metal/nn_metal_tests.blood` — GPU-vs-CPU and validation tests.
+- `nn_metal/q4_metal.blood` — affine Q4 pack/cast/project API, validation and
+  Metal 4 TensorOps kernels.
+- `nn_metal/q4_tests.blood` — affine Q4 GPU correctness/contract tests.
+- `bench/package.blood`, `bench/main.blood` — Q4 vs compact_mul and memory
+  ceiling microbenchmark (`q4bench`).
 - `package.lock` — lockfile for the pinned `metal` dependency.
-- `workspace.blood`, `Makefile` — workspace and build/test entry points.
+- `workspace.blood`, `Makefile` — workspace and build/test/benchmark entry points.

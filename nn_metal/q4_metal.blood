@@ -1,0 +1,444 @@
+/// Affine group-64 Q4 projections for Apple TensorOps / MetalPerformancePrimitives.
+///
+/// Weights are packed as unsigned nibbles (0..15, low nibble = even K) in the
+/// layout [tile of 256 outputs][group of 64 inputs][row in tile][32 bytes].
+/// Scales and biases are separate BF16 arrays indexed [tile][group][row in tile].
+/// Projection uses the M=16 / TileN=256 TensorOps geometry, consumes 16-row
+/// padded BF16 activations and writes FP32 output rows.
+namespace nn_metal
+
+priv const Q4_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+// Raw BF16 bits are carried as ushort so packing and activation casts have
+// explicit, testable round-to-nearest-even conversion independent of bfloat
+// literal/load lowering in the compiler.
+inline float q4_bf16(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+inline ushort q4_bf16_rne(float value) {
+    uint bits = as_type<uint>(value);
+    if ((bits & 0x7f800000u) == 0x7f800000u) {
+        if ((bits & 0x007fffffu) != 0u) {
+            return ushort((bits >> 16) | 0x0040u);
+        }
+        return ushort(bits >> 16);
+    }
+    uint rounded = bits + 0x00007fffu + ((bits >> 16) & 1u);
+    return ushort(rounded >> 16);
+}
+
+struct Q4PackShape {
+    uint out_dim;
+    uint in_dim;
+};
+
+struct Q4CastShape {
+    uint in_dim;
+    uint batch;
+};
+
+struct Q4ProjectShape {
+    uint in_dim;
+    uint out_dim;
+    uint batch;
+};
+
+// One SIMD group (32 lanes) per output row, eight rows per threadgroup, one
+// group of 64 inputs per threadgroup column. Lane l owns K = 2*l and 2*l+1.
+kernel void q4_pack_bf16(device const ushort* source [[buffer(0)]],
+                         device uchar* weights [[buffer(1)]],
+                         device ushort* scales [[buffer(2)]],
+                         device ushort* biases [[buffer(3)]],
+                         constant Q4PackShape& p [[buffer(4)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint row = tg.x * 8u + sg;
+    uint group = tg.y;
+    if (row >= p.out_dim || group >= p.in_dim / 64u) {
+        return;
+    }
+    uint groups = p.in_dim / 64u;
+    uint tile = row / 256u;
+    uint within = row % 256u;
+    device const ushort* src =
+        source + ulong(row) * ulong(p.in_dim) + ulong(group) * 64ul;
+    ushort2 words = reinterpret_cast<device const ushort2*>(src)[lane];
+    float a = q4_bf16(words.x);
+    float b = q4_bf16(words.y);
+    float lo = simd_min(min(a, b));
+    float hi = simd_max(max(a, b));
+    ushort bias_bits = q4_bf16_rne(lo);
+    float bias = q4_bf16(bias_bits);
+    float range = hi - bias;
+    if (range < 0.0f) {
+        range = 0.0f;
+    }
+    ushort scale_bits = q4_bf16_rne(range / 15.0f);
+    float scale = q4_bf16(scale_bits);
+    float qa = 0.0f;
+    float qb = 0.0f;
+    if (scale > 0.0f) {
+        qa = clamp(rint((a - bias) / scale), 0.0f, 15.0f);
+        qb = clamp(rint((b - bias) / scale), 0.0f, 15.0f);
+    }
+    uchar packed = uchar(uint(qa) | (uint(qb) << 4));
+    ulong weight_offset =
+        (ulong(tile) * ulong(groups) + ulong(group)) * 256ul * 32ul +
+        ulong(within) * 32ul + ulong(lane);
+    weights[weight_offset] = packed;
+    ulong param =
+        (ulong(tile) * ulong(groups) + ulong(group)) * 256ul + ulong(within);
+    if (lane == 0u) {
+        scales[param] = scale_bits;
+        biases[param] = bias_bits;
+    }
+}
+
+// FP32 [batch, in_dim] -> padded BF16 [16, in_dim], zeroing rows >= batch.
+kernel void q4_cast_activation(device const float* x [[buffer(0)]],
+                               device ushort* y [[buffer(1)]],
+                               constant Q4CastShape& p [[buffer(2)]],
+                               uint3 tg [[threadgroup_position_in_grid]],
+                               uint3 lid [[thread_position_in_threadgroup]]) {
+    uint col = tg.x * 256u + lid.x;
+    uint row = tg.y;
+    if (col >= p.in_dim) {
+        return;
+    }
+    ushort value = 0u;
+    if (row < p.batch) {
+        value = q4_bf16_rne(x[ulong(row) * ulong(p.in_dim) + ulong(col)]);
+    }
+    y[ulong(row) * ulong(p.in_dim) + ulong(col)] = value;
+}
+
+template <class Tensor, class Body>
+__attribute__((always_inline)) inline void q4_visit(
+    const thread Tensor& values, const thread Body& body) {
+#pragma unroll
+    for (ushort index = 0; index < values.get_capacity(); ++index) {
+        if (values.is_valid_element(index)) {
+            body(index);
+        }
+    }
+}
+
+// Each of the eight simdgroups computes sums for two of the 16 batch rows
+// across up to four consecutive groups of 64 inputs. Values past in_dim are
+// zero, so any group count works. The double-buffer layout is
+// [buffer 0..1][chunk group 0..3][row 0..15].
+inline void q4_input_sums(device const bfloat* input, uint in_dim, uint k_base,
+                          threadgroup float* sums, uint sum_origin,
+                          uint simd_lane, uint simd_group) {
+    device const ushort* raw =
+        reinterpret_cast<device const ushort*>(input);
+#pragma unroll
+    for (uint row_half = 0u; row_half < 2u; ++row_half) {
+        uint row = simd_group + row_half * 8u;
+        ulong row_base = ulong(row) * ulong(in_dim);
+#pragma unroll
+        for (uint chunk = 0u; chunk < 4u; ++chunk) {
+            uint k = k_base + chunk * 64u;
+            float value = 0.0f;
+            if (k < in_dim) {
+                ulong at = row_base + ulong(k) + ulong(simd_lane);
+                value = q4_bf16(raw[at]) + q4_bf16(raw[at + 32ul]);
+            }
+            float sum = simd_sum(value);
+            if (simd_lane == 0u) {
+                sums[sum_origin + chunk * 16u + row] = sum;
+            }
+        }
+    }
+}
+
+// M=16, TileN=256, K=64 TensorOps projection. Pipelined=true is p1 (two
+// cooperative partial accumulators per pair of 64-input groups); false is p0.
+template <bool Pipelined>
+inline void q4_project_tile(device bfloat* input, device uchar* weights,
+                            device const ushort* scales,
+                            device const ushort* biases, device float* output,
+                            threadgroup float* input_sums, uint in_dim,
+                            uint out_dim, uint batch, uint tile,
+                            uint simd_lane, uint simd_group) {
+    auto activation = tensor(
+        input, dextents<int, 2>{int(in_dim), 16},
+        array<int, 2>{1, int(in_dim)});
+    constexpr auto descriptor =
+        matmul2d_descriptor(16, 256, 64, false, true, false);
+    matmul2d<descriptor, execution_simdgroups<8>> operation;
+    const uint quant_groups = in_dim / 64u;
+    auto first_activation = activation.slice<64, 16>(0, 0);
+    device uchar* tile_weights =
+        weights + ulong(tile) * ulong(quant_groups) * 256ul * 32ul;
+    tensor<device uint4b_format, dextents<int, 2>, tensor_inline>
+        first_weight(tile_weights, dextents<int, 2>{64, 256},
+                     array<int, 2>{1, 64});
+    auto first_weight_slice = first_weight.slice<64, 256>(0, 0);
+    auto accumulated =
+        operation.template get_destination_cooperative_tensor<
+            decltype(first_activation), decltype(first_weight_slice), float>();
+    q4_visit(accumulated,
+             [&](ushort index) { accumulated[index] = 0.0f; });
+
+    q4_input_sums(input, in_dim, 0u, input_sums, 0u, simd_lane, simd_group);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto run_group = [&](uint group, thread decltype(accumulated) &partial) {
+        auto input_slice = activation.slice<64, 16>(group * 64u, 0);
+        device uchar* group_weights =
+            tile_weights + ulong(group) * 256ul * 32ul;
+        tensor<device uint4b_format, dextents<int, 2>, tensor_inline> weight(
+            group_weights, dextents<int, 2>{64, 256},
+            array<int, 2>{1, 64});
+        auto weight_slice = weight.slice<64, 256>(0, 0);
+        operation.run(input_slice, weight_slice, partial);
+    };
+    auto finish_group = [&](uint group, thread decltype(accumulated) &partial) {
+        q4_visit(accumulated,
+                 [&](ushort index) __attribute__((always_inline)) {
+                     auto coordinate =
+                         accumulated.get_multidimensional_index(index);
+                     uint col = uint(coordinate[0]);
+                     uint row = uint(coordinate[1]);
+                     ulong parameter =
+                         (ulong(tile) * ulong(quant_groups) + ulong(group)) *
+                             256ul +
+                         ulong(col);
+                     uint sum_offset =
+                         ((group >> 2) & 1u) * 64u + (group & 3u) * 16u;
+                     accumulated[index] +=
+                         partial[index] * q4_bf16(scales[parameter]) +
+                         input_sums[sum_offset + row] *
+                             q4_bf16(biases[parameter]);
+                 });
+        if ((group & 3u) == 3u && group + 1u < quant_groups) {
+            uint next = (group + 1u) >> 2;
+            q4_input_sums(input, in_dim, group * 64u + 64u, input_sums,
+                          (next & 1u) * 64u, simd_lane, simd_group);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    };
+    if constexpr (Pipelined) {
+        uint group = 0u;
+        for (; group + 1u < quant_groups; group += 2u) {
+            decltype(accumulated) first, second;
+            run_group(group, first);
+            run_group(group + 1u, second);
+            finish_group(group, first);
+            finish_group(group + 1u, second);
+        }
+        if (group < quant_groups) {
+            decltype(accumulated) partial;
+            run_group(group, partial);
+            finish_group(group, partial);
+        }
+    } else {
+        for (uint group = 0u; group < quant_groups; ++group) {
+            decltype(accumulated) partial;
+            run_group(group, partial);
+            finish_group(group, partial);
+        }
+    }
+    q4_visit(accumulated, [&](ushort index) {
+        auto coordinate = accumulated.get_multidimensional_index(index);
+        uint col = uint(coordinate[0]);
+        uint row = uint(coordinate[1]);
+        if (row < batch) {
+            output[ulong(row) * ulong(out_dim) + ulong(tile) * 256ul +
+                   ulong(col)] = accumulated[index];
+        }
+    });
+}
+
+// grid = [out_dim / 256, 1, 1], 256 threads (8 simdgroups), 8 x 16 x 256
+// cooperative TensorOps product over 64-input affine groups.
+kernel void q4_mpp_project_p0(device bfloat* input [[buffer(0)]],
+                              device uchar* weights [[buffer(1)]],
+                              device const ushort* scales [[buffer(2)]],
+                              device const ushort* biases [[buffer(3)]],
+                              device float* output [[buffer(4)]],
+                              constant Q4ProjectShape& p [[buffer(5)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float input_sums[128];
+    q4_project_tile<false>(input, weights, scales, biases, output, input_sums,
+                           p.in_dim, p.out_dim, p.batch, tg.x, lane, sg);
+}
+
+kernel void q4_mpp_project_p1(device bfloat* input [[buffer(0)]],
+                              device uchar* weights [[buffer(1)]],
+                              device const ushort* scales [[buffer(2)]],
+                              device const ushort* biases [[buffer(3)]],
+                              device float* output [[buffer(4)]],
+                              constant Q4ProjectShape& p [[buffer(5)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float input_sums[128];
+    q4_project_tile<true>(input, weights, scales, biases, output, input_sums,
+                          p.in_dim, p.out_dim, p.batch, tg.x, lane, sg);
+}
+"""
+
+/// Compiled affine Q4 TensorOps pipelines. Compile once per device, reuse for
+/// every pack/cast/project call, and close after queued work completes.
+pub struct Q4 {
+    pack_pipe: metal.Pipeline,
+    cast_pipe: metal.Pipeline,
+    project_p0_pipe: metal.Pipeline,
+    project_p1_pipe: metal.Pipeline,
+}
+
+priv fn q4_pipeline(dev: metal.Device, lib: metal.Library, name: str) -> metal.Pipeline needs { metal.MetalSys } fails { metal.Error } {
+    let f = lib.new_function(name)?
+    defer f.close()
+    let p = dev.new_pipeline(f)?
+    if p.max_threads() < 256 || p.thread_execution_width() != 32 {
+        p.close()
+        fail metal.Error { message: "nn_metal: Q4 TensorOps pipelines require 32-lane SIMD and 256 threads per group" }
+    }
+    p
+}
+
+/// Compile the affine Q4 pack, 16-row activation cast, and M=16/TileN=256
+/// p0/p1 projection pipelines. Uses Metal 4.0 language mode and fails with
+/// metal.Error if TensorOps or the platform headers are unavailable.
+pub fn Q4.new(dev: metal.Device) -> Q4 needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer opts.close()
+    opts.set_fast_math(false)
+    opts.set_language_version(.V4_0)?
+    let lib = dev.new_library_with_options(Q4_MSL, opts)?
+    defer lib.close()
+    let pack_pipe = q4_pipeline(dev, lib, "q4_pack_bf16")?
+    errdefer pack_pipe.close()
+    let cast_pipe = q4_pipeline(dev, lib, "q4_cast_activation")?
+    errdefer cast_pipe.close()
+    let project_p0_pipe = q4_pipeline(dev, lib, "q4_mpp_project_p0")?
+    errdefer project_p0_pipe.close()
+    let project_p1_pipe = q4_pipeline(dev, lib, "q4_mpp_project_p1")?
+    errdefer project_p1_pipe.close()
+    Q4 { pack_pipe, cast_pipe, project_p0_pipe, project_p1_pipe }
+}
+
+/// Release every compiled Q4 pipeline. Close only after queued work completes.
+pub fn Q4.close(move q: Q4) needs { metal.MetalSys } {
+    q.project_p1_pipe.close()
+    q.project_p0_pipe.close()
+    q.cast_pipe.close()
+    q.pack_pipe.close()
+}
+
+priv fn q4_shape(out_dim: u64, in_dim: u64, what: str) -> () fails { metal.Error } {
+    if out_dim == 0 || in_dim == 0 || out_dim % 256 != 0 || in_dim % 64 != 0 {
+        fail metal.Error { message: "nn_metal: Q4 $what requires positive out multiple of 256 and in multiple of 64" }
+    }
+    if out_dim > MAX_ELEMS || in_dim > MAX_ELEMS || out_dim > MAX_ELEMS / in_dim {
+        fail metal.Error { message: "nn_metal: Q4 $what exceeds 32-bit element indexing" }
+    }
+}
+
+priv fn q4_require_batch(batch: u64) fails { metal.Error } {
+    if batch == 0 || batch > 16 {
+        fail metal.Error { message: "nn_metal: Q4 projection batch must be 1..16" }
+    }
+}
+
+/// Packed weight byte length for a validated Q4 shape.
+pub fn q4_weight_bytes(out_dim: u64, in_dim: u64) -> u64 fails { metal.Error } {
+    q4_shape(out_dim, in_dim, "shape")?
+    out_dim * in_dim / 2
+}
+
+/// Byte length of each BF16 scale or bias array for a validated Q4 shape.
+pub fn q4_param_bytes(out_dim: u64, in_dim: u64) -> u64 fails { metal.Error } {
+    q4_shape(out_dim, in_dim, "shape")?
+    out_dim * (in_dim / 64) * 2
+}
+
+/// Pack BF16 row-major weight matrix [out_dim, in_dim] into MPP affine Q4
+/// weights, scales, and biases. All four buffers must be distinct.
+pub fn Q4.pack(q: Q4, enc: metal.Encoder, source: metal.Buffer, weights: metal.Buffer, scales: metal.Buffer, biases: metal.Buffer, out_dim: u64, in_dim: u64) needs { metal.MetalSys } fails { metal.Error } {
+    q4_shape(out_dim, in_dim, "pack")?
+    let elems = out_dim * in_dim
+    let param_bytes = out_dim * (in_dim / 64) * 2
+    need(source, elems * 2, "Q4 source")?
+    need(weights, elems / 2, "Q4 weights")?
+    need(scales, param_bytes, "Q4 scales")?
+    need(biases, param_bytes, "Q4 biases")?
+    let params: [u32; 2] = [out_dim.to_u32(), in_dim.to_u32()]
+    enc.set_pipeline(q.pack_pipe)?
+    enc.set_buffers(0, [source.at(0), weights.at(0), scales.at(0), biases.at(0)])?
+    enc.set_u32s(4, params)?
+    enc.dispatch(out_dim / 8, in_dim / 64, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Cast FP32 activation rows [batch, in_dim] to padded BF16 [16, in_dim],
+/// zeroing rows >= batch. The 16-row padding is always used (including
+/// batch <= 8) so projection can consume the M=16 TensorOps geometry.
+pub fn Q4.cast_activation(q: Q4, enc: metal.Encoder, x: metal.Buffer, y: metal.Buffer, in_dim: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if in_dim == 0 || in_dim % 64 != 0 || in_dim > MAX_ELEMS {
+        fail metal.Error { message: "nn_metal: Q4 activation in_dim must be a positive multiple of 64" }
+    }
+    q4_require_batch(batch)?
+    if batch > MAX_ELEMS / in_dim {
+        fail metal.Error { message: "nn_metal: Q4 activation batch exceeds 32-bit element indexing" }
+    }
+    if 16u64 > MAX_ELEMS / in_dim {
+        fail metal.Error { message: "nn_metal: Q4 padded activation exceeds 32-bit element indexing" }
+    }
+    need(x, batch * in_dim * 4, "Q4 activation input")?
+    need(y, 16u64 * in_dim * 2, "Q4 activation output")?
+    let params: [u32; 2] = [in_dim.to_u32(), batch.to_u32()]
+    enc.set_pipeline(q.cast_pipe)?
+    enc.set_buffers(0, [x.at(0), y.at(0)])?
+    enc.set_u32s(2, params)?
+    enc.dispatch((in_dim + 255) / 256, 16, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Compute FP32 output [batch, out_dim] = BF16 padded activation [16, in_dim]
+/// times the affine Q4 weight matrix. `batch` is 1..16; activation is always
+/// padded to 16 rows (also for batch <= 8) and rows >= batch are not stored.
+/// Picks p1 (depth-128 pair pipelining) for out_dim <= 2048 and p0 otherwise.
+pub fn Q4.project(q: Q4, enc: metal.Encoder, activation: metal.Buffer, weights: metal.Buffer, scales: metal.Buffer, biases: metal.Buffer, output: metal.Buffer, batch: u64, out_dim: u64, in_dim: u64) needs { metal.MetalSys } fails { metal.Error } {
+    q4_shape(out_dim, in_dim, "project")?
+    q4_require_batch(batch)?
+    let elems = out_dim * in_dim
+    if batch > MAX_ELEMS / out_dim || 16u64 > MAX_ELEMS / in_dim {
+        fail metal.Error { message: "nn_metal: Q4 projection exceeds 32-bit element indexing" }
+    }
+    let param_bytes = out_dim * (in_dim / 64) * 2
+    need(activation, 16u64 * in_dim * 2, "Q4 activation")?
+    need(weights, elems / 2, "Q4 weights")?
+    need(scales, param_bytes, "Q4 scales")?
+    need(biases, param_bytes, "Q4 biases")?
+    need(output, batch * out_dim * 4, "Q4 output")?
+    let params: [u32; 3] = [in_dim.to_u32(), out_dim.to_u32(), batch.to_u32()]
+    if out_dim <= 2048u64 {
+        enc.set_pipeline(q.project_p1_pipe)?
+    } else {
+        enc.set_pipeline(q.project_p0_pipe)?
+    }
+    enc.set_buffers(0, [
+        activation.at(0),
+        weights.at(0),
+        scales.at(0),
+        biases.at(0),
+        output.at(0),
+    ])?
+    enc.set_u32s(5, params)?
+    enc.dispatch(out_dim / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
