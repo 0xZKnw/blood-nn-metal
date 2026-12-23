@@ -43,13 +43,16 @@ than required; extra elements are ignored. Operands and outputs must be
 distinct and non-overlapping unless a method documents an in-place update.
 
 - `Ops.new(dev) -> Ops` compiles the MSL library with fast math disabled and
-  keeps the ten compiled pipelines (embedding, norm, residual, conv, SwiGLU,
-  single-row head, and 2/4/8/16-row head batch). `Ops.close(move ops)` releases
-  them.
+  keeps the compiled pipelines (embedding single/batch, norm, residual,
+  fused residual+norm, conv single/batch, SwiGLU, single-row head, and
+  2/4/8/16-row head batch). `Ops.close(move ops)` releases them.
 - `embed(ops, enc, table, x, token, vocab, dim)` copies raw BF16 row `token`
   from row-major `[vocab, dim]` into FP32 `x [dim]`. `token < vocab`.
   `embed_row(..., token, vocab, dim, row)` writes the same output to x row
   `row` at byte offset `row * dim * 4`, requiring x to hold `row + 1` rows.
+  `embed_batch(..., tokens, vocab, dim, batch)` gathers `batch` in `1..=128`
+  token rows into contiguous FP32 rows with one dispatch (bit-identical to
+  `embed_row` per row).
 - `norm(ops, enc, x, weight, y, dim, eps)` computes
   `y[i] = BF16(weight[i]) * (x[i] * rsqrt(mean(x^2) + eps))` over one FP32 row
   with raw BF16 `weight [dim]`. `eps` must be finite and non-negative.
@@ -60,7 +63,10 @@ distinct and non-overlapping unless a method documents an in-place update.
 - `residual(ops, enc, x, branch, weight, dim, eps)` updates FP32 x in place:
   `x[i] += BF16(weight[i]) * RMSNorm(branch)[i]`. `residual_batch(..., dim,
   eps, batch)` applies the same update to `batch` contiguous rows. x and
-  branch must be distinct.
+  branch must be distinct. `residual_norm_batch(..., post_weight,
+  norm_weight, y, dim, eps, batch)` fuses that update with a following
+  RMSNorm of x into y in one dispatch, preserving the two-kernel arithmetic
+  bit-for-bit.
 - `conv(ops, enc, projected, filter, state, y, pos, dim, width)` performs one
   depthwise ring-convolution token step. `projected` is FP32 `[3 * dim]` laid
   out as `[b | c | gate_x]`; `filter` is raw BF16 row-major `[dim, width]`;
@@ -70,6 +76,9 @@ distinct and non-overlapping unless a method documents an in-place update.
   `conv_row(..., pos, dim, width, row)` reads projected row `row` (`[row,
   3 * dim]`), writes FP32 y row `row` (`[row, dim]`), and shares the same
   `[width, dim]` state ring. Buffers are bound at the validated row offsets.
+  `conv_batch(..., pos, dim, width, batch)` applies consecutive rows
+  `pos..pos+batch-1` in one dispatch (width 7 filtered) while preserving the
+  sequential causal ring order and final state; batch 1 routes to `conv_row`.
 - `swiglu(ops, enc, w1, w3, y, dim)` computes `y = silu(w1) * w3` over FP32
   `dim` elements using `precise::exp` and the sign-stable branch. The batched
   variant is `swiglu_batch(..., dim, batch)` over `batch` contiguous rows
@@ -196,6 +205,10 @@ heap in the encode path.
 batched entry points, against independent CPU references on odd and boundary
 shapes: BF16 embedding, RMSNorm and residual (single, batched, row view, varied
 eps), sign-changing SwiGLU, multi-step ring convolution wrap and row offsets,
+batch coverage for `embed_batch` across 1..128 tokens with untouched-row
+sentinels, `residual_norm_batch` bit-for-bit against `residual_batch` followed
+by `norm_batch`, and `conv_batch` bit-for-bit against sequential `conv_row`
+for widths 7 and 5 including ring wrap, plus their validation rejections,
 FP16 head for aligned/unaligned widths and partial row groups, bit-for-bit
 `head_batch` parity with per-row `head` across 1/2/3/4-row, 8/16-row tiles and
 larger tiled batches with every width tail remainder, validation errors, and a

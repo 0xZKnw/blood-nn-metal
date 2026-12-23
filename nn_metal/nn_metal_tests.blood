@@ -928,3 +928,352 @@ test "successful encode path does not allocate Blood heap" {
         cb.wait()?
     }
 }
+
+test "embed_batch gathers varied tokens up to 128 rows and rejects invalid batches" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Ops.new(dev)?
+        defer ops.close()
+
+        let vocab = 11u64
+        let dim = 37u64
+        let table = bf16_pattern(vocab * dim, 11u64)
+        let bt = dev.new_buffer(vocab * dim * 2)?
+        defer bt.close()
+        bt.write_u16(0, table)?
+
+        let batches: [u64; 9] = [1, 2, 7, 16, 17, 33, 64, 127, 128]
+        for bidx in 0..batches.len() {
+            let batch = batches[bidx]
+            let tokens = Vec.with_capacity<u32>(batch)
+            for i in 0..batch {
+                let tok = ((i * 5u64 + i / 7u64 + bidx * 3u64) % vocab).to_u32()
+                tokens.push(tok)
+            }
+            let extra: u64 = 2
+            let total = (batch + extra) * dim
+            let init = f32_pattern(total, 300u64 + bidx)
+            let bx = dev.new_buffer(total * 4)?
+            defer bx.close()
+            bx.write_f32(0, init.view_of())?
+            let cb = q.new_command_buffer()?
+            defer cb.close()
+            let enc = cb.compute_encoder()?
+            defer enc.close()
+            ops.embed_batch(enc, bt, bx, tokens.view_of(), vocab, dim, batch)?
+            enc.end()?
+            cb.commit()?
+            cb.wait()?
+            let got = read_f32s(bx, total)?
+            for r in 0..batch {
+                let want = cpu_embed(table, tokens[r].to_u64(), dim)
+                for i in 0..dim {
+                    assert got[r * dim + i].to_bits() == want[i].to_bits()
+                }
+            }
+            for r in batch..batch + extra {
+                for i in 0..dim {
+                    assert got[r * dim + i].to_bits() == init[r * dim + i].to_bits()
+                }
+            }
+        }
+
+        let one: [u32; 1] = [3]
+        let bad_token: [u32; 1] = [vocab.to_u32()]
+        let two: [u32; 2] = [0, vocab.to_u32() - 1u32]
+        let bad = dev.new_buffer(2 * dim * 4)?
+        defer bad.close()
+        let tiny_x = dev.new_buffer(2 * dim * 4 - 4)?
+        defer tiny_x.close()
+        let tiny_tab = dev.new_buffer(vocab * dim * 2 - 2)?
+        defer tiny_tab.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let r0 = try { ops.embed_batch(enc, bt, bad, one[0..1], vocab, dim, 0u64)?; false } catch { metal.Error { message } => message.contains("embed batch must be in 1..=128") }
+        assert r0
+        let r129 = try { ops.embed_batch(enc, bt, bad, one[0..1], vocab, dim, 129u64)?; false } catch { metal.Error { message } => message.contains("embed batch must be in 1..=128") }
+        assert r129
+        let rshort_tokens = try { ops.embed_batch(enc, bt, bad, one[0..1], vocab, dim, 2u64)?; false } catch { metal.Error { message } => message.contains("token list too short") }
+        assert rshort_tokens
+        let rtoken = try { ops.embed_batch(enc, bt, bad, bad_token[0..1], vocab, dim, 1u64)?; false } catch { metal.Error { message } => message.contains("embedding token out of range") }
+        assert rtoken
+        let rtab = try { ops.embed_batch(enc, tiny_tab, bad, two[0..2], vocab, dim, 2u64)?; false } catch { metal.Error { message } => message.contains("embedding table") }
+        assert rtab
+        let rx = try { ops.embed_batch(enc, bt, tiny_x, two[0..2], vocab, dim, 2u64)?; false } catch { metal.Error { message } => message.contains("embedding output") }
+        assert rx
+        // Failed validation leaves the encoder usable for a valid dispatch.
+        let ok = dev.new_buffer(2 * dim * 4)?
+        defer ok.close()
+        ops.embed_batch(enc, bt, ok, two[0..2], vocab, dim, 2u64)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+}
+
+test "residual_norm_batch matches residual_batch then norm_batch bit-for-bit" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Ops.new(dev)?
+        defer ops.close()
+
+        let dims: [u64; 4] = [13, 64, 257, 513]
+        let batches: [u64; 3] = [1, 17, 33]
+        for didx in 0..dims.len() {
+            let dim = dims[didx]
+            let eps = if didx % 2u64 == 0u64 { 1.0e-5f32 } else { 0.001f32 }
+            let post = bf16_pattern(dim, 20u64 + didx)
+            let normw = bf16_pattern(dim, 30u64 + didx)
+            let bpost = dev.new_buffer(dim * 2)?
+            defer bpost.close()
+            let bnorm = dev.new_buffer(dim * 2)?
+            defer bnorm.close()
+            bpost.write_u16(0, post)?
+            bnorm.write_u16(0, normw)?
+            for bidx in 0..batches.len() {
+                let batch = batches[bidx]
+                let elems = batch * dim
+                let x = f32_pattern(elems, 40u64 + didx * 7u64 + bidx)
+                let branch = f32_pattern(elems, 50u64 + didx * 5u64 + bidx)
+                let bx_f = dev.new_buffer(elems * 4)?
+                defer bx_f.close()
+                let bx_r = dev.new_buffer(elems * 4)?
+                defer bx_r.close()
+                let bbranch = dev.new_buffer(elems * 4)?
+                defer bbranch.close()
+                let by_f = dev.new_buffer(elems * 4)?
+                defer by_f.close()
+                let by_r = dev.new_buffer(elems * 4)?
+                defer by_r.close()
+                bx_f.write_f32(0, x.view_of())?
+                bx_r.write_f32(0, x.view_of())?
+                bbranch.write_f32(0, branch.view_of())?
+
+                let cb_f = q.new_command_buffer()?
+                defer cb_f.close()
+                let enc_f = cb_f.compute_encoder()?
+                defer enc_f.close()
+                ops.residual_norm_batch(enc_f, bx_f, bbranch, bpost, bnorm, by_f, dim, eps, batch)?
+                enc_f.end()?
+                cb_f.commit()?
+                cb_f.wait()?
+
+                let cb_r = q.new_command_buffer()?
+                defer cb_r.close()
+                let enc_r = cb_r.compute_encoder()?
+                defer enc_r.close()
+                ops.residual_batch(enc_r, bx_r, bbranch, bpost, dim, eps, batch)?
+                ops.norm_batch(enc_r, bx_r, bnorm, by_r, dim, eps, batch)?
+                enc_r.end()?
+                cb_r.commit()?
+                cb_r.wait()?
+
+                let xr = read_f32s(bx_r, elems)?
+                let xf = read_f32s(bx_f, elems)?
+                let yr = read_f32s(by_r, elems)?
+                let yf = read_f32s(by_f, elems)?
+                for i in 0..elems {
+                    assert xf[i].to_bits() == xr[i].to_bits()
+                    assert yf[i].to_bits() == yr[i].to_bits()
+                }
+            }
+        }
+
+        // Non-negative finite epsilon and buffer validation.
+        let dim = 13u64
+        let batch = 17u64
+        let elems = batch * dim
+        let post = bf16_pattern(dim, 61u64)
+        let normw = bf16_pattern(dim, 62u64)
+        let x = f32_pattern(elems, 63u64)
+        let branch = f32_pattern(elems, 64u64)
+        let bpost = dev.new_buffer(dim * 2)?
+        defer bpost.close()
+        let bnorm = dev.new_buffer(dim * 2)?
+        defer bnorm.close()
+        bpost.write_u16(0, post)?
+        bnorm.write_u16(0, normw)?
+        let bx = dev.new_buffer(elems * 4)?
+        defer bx.close()
+        let bb = dev.new_buffer(elems * 4)?
+        defer bb.close()
+        let by = dev.new_buffer(elems * 4)?
+        defer by.close()
+        bx.write_f32(0, x.view_of())?
+        bb.write_f32(0, branch.view_of())?
+        let xsmall = dev.new_buffer(elems * 4 - 4)?
+        defer xsmall.close()
+        let bsmall = dev.new_buffer(elems * 4 - 4)?
+        defer bsmall.close()
+        let ysmall = dev.new_buffer(elems * 4 - 4)?
+        defer ysmall.close()
+        let psmall = dev.new_buffer(dim * 2 - 2)?
+        defer psmall.close()
+        let nsmall = dev.new_buffer(dim * 2 - 2)?
+        defer nsmall.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let rd = try { ops.residual_norm_batch(enc, bx, bb, bpost, bnorm, by, 0u64, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm") }
+        assert rd
+        let reps = try { ops.residual_norm_batch(enc, bx, bb, bpost, bnorm, by, dim, -1.0e-3f32, batch)?; false } catch { metal.Error { message } => message.contains("eps") }
+        assert reps
+        let rb = try { ops.residual_norm_batch(enc, bx, bb, bpost, bnorm, by, dim, 1.0e-5f32, 0u64)?; false } catch { metal.Error { message } => message.contains("residual_norm batch") }
+        assert rb
+        let rx = try { ops.residual_norm_batch(enc, xsmall, bb, bpost, bnorm, by, dim, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm x") }
+        assert rx
+        let rbr = try { ops.residual_norm_batch(enc, bx, bsmall, bpost, bnorm, by, dim, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm branch") }
+        assert rbr
+        let rp = try { ops.residual_norm_batch(enc, bx, bb, psmall, bnorm, by, dim, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm post weight") }
+        assert rp
+        let rn = try { ops.residual_norm_batch(enc, bx, bb, bpost, nsmall, by, dim, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm norm weight") }
+        assert rn
+        let ry = try { ops.residual_norm_batch(enc, bx, bb, bpost, bnorm, ysmall, dim, 1.0e-5f32, batch)?; false } catch { metal.Error { message } => message.contains("residual_norm output") }
+        assert ry
+        // Failed validation leaves the encoder usable for a valid dispatch.
+        ops.residual_norm_batch(enc, bx, bb, bpost, bnorm, by, dim, 1.0e-5f32, batch)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+}
+
+test "conv_batch matches sequential conv_row across ring wrap for widths 7 and 5" {
+    provide { metal.MetalSys } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let q = dev.new_queue()?
+        defer q.close()
+        let ops = Ops.new(dev)?
+        defer ops.close()
+
+        let shapes: [(u64, u64, u64); 2] = [
+            (13, 7, 5),
+            (11, 5, 3),
+        ]
+        let batches: [u64; 8] = [1, 2, 7, 16, 17, 32, 48, 64]
+        for sidx in 0..shapes.len() {
+            let (dim, width, pos0) = shapes[sidx]
+            let filter = bf16_pattern(dim * width, 70u64 + sidx)
+            let bf = dev.new_buffer(dim * width * 2)?
+            defer bf.close()
+            bf.write_u16(0, filter)?
+            let init_state = f32_pattern(dim * width, 90u64 + sidx)
+            for bidx in 0..batches.len() {
+                let batch = batches[bidx]
+                let projected = f32_pattern(batch * 3u64 * dim, 100u64 + sidx * 10u64 + bidx)
+                let bp = dev.new_buffer(batch * 3u64 * dim * 4)?
+                defer bp.close()
+                bp.write_f32(0, projected.view_of())?
+                let extra: u64 = 2
+                let y_init = f32_pattern((batch + extra) * dim, 130u64 + sidx * 10u64 + bidx)
+                let by_w = dev.new_buffer((batch + extra) * dim * 4)?
+                defer by_w.close()
+                let by_r = dev.new_buffer((batch + extra) * dim * 4)?
+                defer by_r.close()
+                by_w.write_f32(0, y_init.view_of())?
+                by_r.write_f32(0, y_init.view_of())?
+                let bs_w = dev.new_buffer(dim * width * 4)?
+                defer bs_w.close()
+                let bs_r = dev.new_buffer(dim * width * 4)?
+                defer bs_r.close()
+                bs_w.write_f32(0, init_state.view_of())?
+                bs_r.write_f32(0, init_state.view_of())?
+
+                let cb_w = q.new_command_buffer()?
+                defer cb_w.close()
+                let enc_w = cb_w.compute_encoder()?
+                defer enc_w.close()
+                ops.conv_batch(enc_w, bp, bf, bs_w, by_w, pos0, dim, width, batch)?
+                enc_w.end()?
+                cb_w.commit()?
+                cb_w.wait()?
+
+                let cb_r = q.new_command_buffer()?
+                defer cb_r.close()
+                let enc_r = cb_r.compute_encoder()?
+                defer enc_r.close()
+                for row in 0..batch {
+                    ops.conv_row(enc_r, bp, bf, bs_r, by_r, pos0 + row, dim, width, row)?
+                }
+                enc_r.end()?
+                cb_r.commit()?
+                cb_r.wait()?
+
+                let y_w = read_f32s(by_w, (batch + extra) * dim)?
+                let y_r = read_f32s(by_r, (batch + extra) * dim)?
+                for i in 0..batch * dim {
+                    assert y_w[i].to_bits() == y_r[i].to_bits()
+                }
+                for i in batch * dim..(batch + extra) * dim {
+                    assert y_w[i].to_bits() == y_init[i].to_bits()
+                    assert y_r[i].to_bits() == y_init[i].to_bits()
+                }
+                let s_w = read_f32s(bs_w, dim * width)?
+                let s_r = read_f32s(bs_r, dim * width)?
+                for i in 0..dim * width {
+                    assert s_w[i].to_bits() == s_r[i].to_bits()
+                }
+            }
+        }
+
+        // Validation rejections.
+        let dim = 8u64
+        let width = 3u64
+        let batch = 2u64
+        let filter = bf16_pattern(dim * width, 150u64)
+        let bf = dev.new_buffer(dim * width * 2)?
+        defer bf.close()
+        bf.write_u16(0, filter)?
+        let proj = f32_pattern(batch * 3u64 * dim, 151u64)
+        let bp = dev.new_buffer(batch * 3u64 * dim * 4)?
+        defer bp.close()
+        bp.write_f32(0, proj.view_of())?
+        let state = f32_pattern(dim * width, 152u64)
+        let bs = dev.new_buffer(dim * width * 4)?
+        defer bs.close()
+        bs.write_f32(0, state.view_of())?
+        let by = dev.new_buffer(batch * dim * 4)?
+        defer by.close()
+        let bp_small = dev.new_buffer(batch * 3u64 * dim * 4 - 4)?
+        defer bp_small.close()
+        let bf_small = dev.new_buffer(dim * width * 2 - 2)?
+        defer bf_small.close()
+        let bs_small = dev.new_buffer(dim * width * 4 - 4)?
+        defer bs_small.close()
+        let by_small = dev.new_buffer(batch * dim * 4 - 4)?
+        defer by_small.close()
+        let cb = q.new_command_buffer()?
+        defer cb.close()
+        let enc = cb.compute_encoder()?
+        defer enc.close()
+        let rd = try { ops.conv_batch(enc, bp, bf, bs, by, 0u64, 0u64, width, batch)?; false } catch { metal.Error { message } => message.contains("conv dimensions") }
+        assert rd
+        let rw = try { ops.conv_batch(enc, bp, bf, bs, by, 0u64, dim, 0u64, batch)?; false } catch { metal.Error { message } => message.contains("conv width") }
+        assert rw
+        let rb = try { ops.conv_batch(enc, bp, bf, bs, by, 0u64, dim, width, 0u64)?; false } catch { metal.Error { message } => message.contains("conv batch") }
+        assert rb
+        let rp = try { ops.conv_batch(enc, bp_small, bf, bs, by, 0u64, dim, width, batch)?; false } catch { metal.Error { message } => message.contains("conv projected") }
+        assert rp
+        let rf = try { ops.conv_batch(enc, bp, bf_small, bs, by, 0u64, dim, width, batch)?; false } catch { metal.Error { message } => message.contains("conv filter") }
+        assert rf
+        let rs = try { ops.conv_batch(enc, bp, bf, bs_small, by, 0u64, dim, width, batch)?; false } catch { metal.Error { message } => message.contains("conv state") }
+        assert rs
+        let ry = try { ops.conv_batch(enc, bp, bf, bs, by_small, 0u64, dim, width, batch)?; false } catch { metal.Error { message } => message.contains("conv output") }
+        assert ry
+        // Failed validation leaves the encoder usable for a valid dispatch.
+        ops.conv_batch(enc, bp, bf, bs, by, 0u64, dim, width, batch)?
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+    }
+}

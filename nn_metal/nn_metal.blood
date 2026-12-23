@@ -38,6 +38,13 @@ struct ConvShape {
     uint slot;
 };
 
+struct ConvBatchShape {
+    uint dim;
+    uint width;
+    uint slot;
+    uint batch;
+};
+
 struct SwigluShape {
     uint total;
 };
@@ -62,6 +69,23 @@ kernel void embed_bf16(device const ushort* table [[buffer(0)]],
     }
     const ulong index = ulong(m.token) * ulong(m.dim) + ulong(gid);
     x[gid] = nn_bf16(table[index]);
+}
+
+/// Batched BF16 embedding: params [dim, batch, token0..token127].
+kernel void embed_bf16_batch(device const ushort* table [[buffer(0)]],
+                             device float* x [[buffer(1)]],
+                             constant uint* params [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
+    const uint dim = params[0];
+    const uint batch = params[1];
+    const ulong total = ulong(dim) * ulong(batch);
+    if (ulong(gid) >= total) {
+        return;
+    }
+    const uint row = gid / dim;
+    const uint col = gid - row * dim;
+    const ulong token = ulong(params[2u + row]);
+    x[gid] = nn_bf16(table[token * ulong(dim) + ulong(col)]);
 }
 
 // One threadgroup of 256 threads per row; each thread owns a strided subset.
@@ -139,6 +163,70 @@ kernel void residual_rmsnorm_rows(device float* x [[buffer(0)]],
     }
 }
 
+// Fused residual RMSNorm (branch, post_weight) followed by RMSNorm of the
+// updated x with norm_weight into y. Each row follows exactly the two-kernel
+// reduction and accumulation order of residual_rmsnorm_rows then rmsnorm_rows.
+kernel void residual_norm_rows(device float* x [[buffer(0)]],
+                               device const float* branch [[buffer(1)]],
+                               device const ushort* post_weight [[buffer(2)]],
+                               device const ushort* norm_weight [[buffer(3)]],
+                               device float* y [[buffer(4)]],
+                               constant NormShape& m [[buffer(5)]],
+                               uint row [[threadgroup_position_in_grid]],
+                               uint lid [[thread_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]],
+                               uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float partial[8];
+    threadgroup float inverse[1];
+
+    const ulong base = ulong(row) * ulong(m.dim);
+    float acc = 0.0f;
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float v = branch[base + i];
+        acc += v * v;
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        partial[sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(m.dim)) + m.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv = inverse[0];
+    float acc_next = 0.0f;
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float normalized = branch[base + i] * inv;
+        const float updated = x[base + i] + nn_bf16(post_weight[i]) * normalized;
+        x[base + i] = updated;
+        acc_next += updated * updated;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    acc_next = simd_sum(acc_next);
+    if (lane == 0u) {
+        partial[sg] = acc_next;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        const float v = lane < 8u ? partial[lane] : 0.0f;
+        const float total = simd_sum(v);
+        if (lane == 0u) {
+            inverse[0] = precise::rsqrt(total * (1.0f / float(m.dim)) + m.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_next = inverse[0];
+    for (ulong i = ulong(lid); i < ulong(m.dim); i += 256ul) {
+        const float normalized = x[base + i] * inv_next;
+        y[base + i] = nn_bf16(norm_weight[i]) * normalized;
+    }
+}
+
 // projected = [b | c | x], each dim wide. filter is raw BF16 [dim, width].
 // state is FP32 [width, dim] holding b*x in ring slot pos % width.
 kernel void conv_ring(device const float* projected [[buffer(0)]],
@@ -165,6 +253,90 @@ kernel void conv_ring(device const float* projected [[buffer(0)]],
     sum += current * nn_bf16(filter[ulong(ch) * width + width - 1ul]);
     y[ch] = c * sum;
     state[ulong(m.slot) * dim + ulong(ch)] = current;
+}
+
+inline float conv_bx(device const float* projected, uint rr, ulong dim, ulong ch) {
+    const ulong off = ulong(rr) * 3ul * dim + ch;
+    return projected[off] * projected[off + 2ul * dim];
+}
+
+// Batched causal depthwise ring convolution over `batch` contiguous projected
+// rows. Reads pre-batch history from the unchanged ring and in-batch values
+// directly from projected; writes the final ring slots after all rows.
+kernel void conv_batch_ring(device const float* projected [[buffer(0)]],
+                            device const ushort* filter [[buffer(1)]],
+                            device float* state [[buffer(2)]],
+                            device float* y [[buffer(3)]],
+                            constant ConvBatchShape& m [[buffer(4)]],
+                            uint ch [[thread_position_in_grid]]) {
+    if (ch >= m.dim) {
+        return;
+    }
+    const ulong dim = ulong(m.dim);
+    const uint width = m.width;
+    const uint batch = m.batch;
+    const uint base_slot = m.slot;
+    const ulong ch64 = ulong(ch);
+    if (width == 7u) {
+        const float wts[7] = {
+            nn_bf16(filter[ch64 * 7ul + 0ul]),
+            nn_bf16(filter[ch64 * 7ul + 1ul]),
+            nn_bf16(filter[ch64 * 7ul + 2ul]),
+            nn_bf16(filter[ch64 * 7ul + 3ul]),
+            nn_bf16(filter[ch64 * 7ul + 4ul]),
+            nn_bf16(filter[ch64 * 7ul + 5ul]),
+            nn_bf16(filter[ch64 * 7ul + 6ul]),
+        };
+        for (uint rr = 0u; rr < batch; ++rr) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (uint tap = 0u; tap < 6u; ++tap) {
+                const int t = int(rr) - 6 + int(tap);
+                float value;
+                if (t >= 0) {
+                    value = conv_bx(projected, uint(t), dim, ch64);
+                } else {
+                    const uint slot = (base_slot + rr + 1u + tap) % 7u;
+                    value = state[ulong(slot) * dim + ch64];
+                }
+                sum += value * wts[tap];
+            }
+            sum += conv_bx(projected, rr, dim, ch64) * wts[6];
+            const ulong off = ulong(rr) * 3ul * dim + ch64;
+            y[ulong(rr) * dim + ch64] = projected[off + dim] * sum;
+        }
+    } else {
+        for (uint rr = 0u; rr < batch; ++rr) {
+            float sum = 0.0f;
+            for (uint tap = 0u; tap + 1u < width; ++tap) {
+                const int t = int(rr) - int(width) + 1 + int(tap);
+                float value;
+                if (t >= 0) {
+                    value = conv_bx(projected, uint(t), dim, ch64);
+                } else {
+                    const uint slot = (base_slot + rr + 1u + tap) % width;
+                    value = state[ulong(slot) * dim + ch64];
+                }
+                sum += value * nn_bf16(filter[ch64 * ulong(width) + ulong(tap)]);
+            }
+            const float current = conv_bx(projected, rr, dim, ch64);
+            sum += current * nn_bf16(filter[ch64 * ulong(width) + ulong(width - 1u)]);
+            const ulong off = ulong(rr) * 3ul * dim + ch64;
+            y[ulong(rr) * dim + ch64] = projected[off + dim] * sum;
+        }
+    }
+    if (batch >= width) {
+        for (uint k = 0u; k < width; ++k) {
+            const uint rr = batch - width + k;
+            const uint slot = (base_slot + rr) % width;
+            state[ulong(slot) * dim + ch64] = conv_bx(projected, rr, dim, ch64);
+        }
+    } else {
+        for (uint rr = 0u; rr < batch; ++rr) {
+            const uint slot = (base_slot + rr) % width;
+            state[ulong(slot) * dim + ch64] = conv_bx(projected, rr, dim, ch64);
+        }
+    }
 }
 
 kernel void swiglu(device const float* w1 [[buffer(0)]],
@@ -372,9 +544,12 @@ kernel void head_batch16_f16(device const float* x [[buffer(0)]],
 /// Compiled pipelines for the non-attention neural-network operations.
 pub struct Ops {
     embed_pipe: metal.Pipeline,
+    embed_batch_pipe: metal.Pipeline,
     norm_pipe: metal.Pipeline,
     residual_pipe: metal.Pipeline,
+    residual_norm_pipe: metal.Pipeline,
     conv_pipe: metal.Pipeline,
+    conv_batch_pipe: metal.Pipeline,
     swiglu_pipe: metal.Pipeline,
     head_pipe: metal.Pipeline,
     head_batch2_pipe: metal.Pipeline,
@@ -403,12 +578,18 @@ pub fn Ops.new(dev: metal.Device) -> Ops needs { metal.MetalSys } fails { metal.
     defer lib.close()
     let embed_pipe = ops_pipeline(dev, lib, "embed_bf16")?
     errdefer embed_pipe.close()
+    let embed_batch_pipe = ops_pipeline(dev, lib, "embed_bf16_batch")?
+    errdefer embed_batch_pipe.close()
     let norm_pipe = ops_pipeline(dev, lib, "rmsnorm_rows")?
     errdefer norm_pipe.close()
     let residual_pipe = ops_pipeline(dev, lib, "residual_rmsnorm_rows")?
     errdefer residual_pipe.close()
+    let residual_norm_pipe = ops_pipeline(dev, lib, "residual_norm_rows")?
+    errdefer residual_norm_pipe.close()
     let conv_pipe = ops_pipeline(dev, lib, "conv_ring")?
     errdefer conv_pipe.close()
+    let conv_batch_pipe = ops_pipeline(dev, lib, "conv_batch_ring")?
+    errdefer conv_batch_pipe.close()
     let swiglu_pipe = ops_pipeline(dev, lib, "swiglu")?
     errdefer swiglu_pipe.close()
     let head_pipe = ops_pipeline(dev, lib, "head_f16")?
@@ -423,9 +604,12 @@ pub fn Ops.new(dev: metal.Device) -> Ops needs { metal.MetalSys } fails { metal.
     errdefer head_batch16_pipe.close()
     Ops {
         embed_pipe,
+        embed_batch_pipe,
         norm_pipe,
         residual_pipe,
+        residual_norm_pipe,
         conv_pipe,
+        conv_batch_pipe,
         swiglu_pipe,
         head_pipe,
         head_batch2_pipe,
@@ -444,9 +628,12 @@ pub fn Ops.close(move ops: Ops) needs { metal.MetalSys } {
     ops.head_batch2_pipe.close()
     ops.head_pipe.close()
     ops.swiglu_pipe.close()
+    ops.conv_batch_pipe.close()
     ops.conv_pipe.close()
+    ops.residual_norm_pipe.close()
     ops.residual_pipe.close()
     ops.norm_pipe.close()
+    ops.embed_batch_pipe.close()
     ops.embed_pipe.close()
 }
 
@@ -512,6 +699,42 @@ pub fn Ops.embed_row(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal
     enc.set_buffers(0, [table.at(0), x.at(offset)])?
     enc.set_u32s(2, params)?
     enc.dispatch((dim + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Largest token batch accepted by `embed_batch`.
+pub const MAX_EMBED_BATCH: u64 = 128
+
+/// Batched embedding for 1..128 token ids into contiguous FP32 rows of dim.
+pub fn Ops.embed_batch(ops: Ops, enc: metal.Encoder, table: metal.Buffer, x: metal.Buffer, tokens: [u32], vocab: u64, dim: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    if batch == 0 || batch > MAX_EMBED_BATCH {
+        fail metal.Error { message: "nn_metal: embed batch must be in 1..=128" }
+    }
+    if tokens.len() < batch {
+        fail metal.Error { message: "nn_metal: embed batch token list too short" }
+    }
+    let elems = checked_elems(vocab, dim, "embedding table")?
+    require_positive(dim, "embedding dim")?
+    if batch > MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: embed batch exceeds 32-bit element indexing" }
+    }
+    let out_elems = batch * dim
+    need(table, elems * 2, "embedding table")?
+    need(x, out_elems * 4, "embedding output")?
+    let params: [u32; 130] = [0; 130]
+    params[0] = dim.to_u32()
+    params[1] = batch.to_u32()
+    for i in 0..batch {
+        let token = tokens[i].to_u64()
+        if token >= vocab {
+            fail metal.Error { message: "nn_metal: embedding token out of range" }
+        }
+        params[2u64 + i] = token.to_u32()
+    }
+    enc.set_pipeline(ops.embed_batch_pipe)?
+    enc.set_buffers(0, [table.at(0), x.at(0)])?
+    enc.set_u32s(2, params[0..2 + batch])?
+    enc.dispatch((out_elems + 255u64) / 256u64, 1, 1, 256, 1, 1)?
     enc.memory_barrier(.Buffers)?
 }
 
@@ -585,6 +808,30 @@ pub fn Ops.residual_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch:
     enc.memory_barrier(.Buffers)?
 }
 
+/// Batched residual update of x plus RMSNorm into y in one dispatch:
+/// x += RMSNorm(branch, post_weight); y = RMSNorm(x, norm_weight). Both
+/// reductions follow residual_batch then norm_batch bit-for-bit.
+pub fn Ops.residual_norm_batch(ops: Ops, enc: metal.Encoder, x: metal.Buffer, branch: metal.Buffer, post_weight: metal.Buffer, norm_weight: metal.Buffer, y: metal.Buffer, dim: u64, eps: f32, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "residual_norm")?
+    require_eps(eps)?
+    require_positive(batch, "residual_norm batch")?
+    if batch > MAX_ELEMS / dim {
+        fail metal.Error { message: "nn_metal: residual_norm batch exceeds 32-bit element indexing" }
+    }
+    let elems = batch * dim
+    need(x, elems * 4, "residual_norm x")?
+    need(branch, elems * 4, "residual_norm branch")?
+    need(post_weight, dim * 2, "residual_norm post weight")?
+    need(norm_weight, dim * 2, "residual_norm norm weight")?
+    need(y, elems * 4, "residual_norm output")?
+    let params: [u32; 2] = [dim.to_u32(), eps.to_bits()]
+    enc.set_pipeline(ops.residual_norm_pipe)?
+    enc.set_buffers(0, [x.at(0), branch.at(0), post_weight.at(0), norm_weight.at(0), y.at(0)])?
+    enc.set_u32s(5, params)?
+    enc.dispatch(batch, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
 /// Depthwise ring-convolution step for one position over [dim, width] BF16 filter.
 pub fn Ops.conv(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, dim: u64, width: u64) needs { metal.MetalSys } fails { metal.Error } {
     ops.conv_row(enc, projected, filter, state, y, pos, dim, width, 0u64)?
@@ -620,6 +867,33 @@ pub fn Ops.conv_row(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filte
         state.at(0),
         y.at(y_offset),
     ])?
+    enc.set_u32s(4, params)?
+    enc.dispatch((dim + 255) / 256, 1, 1, 256, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+}
+
+/// Batched causal ring-convolution over `batch` contiguous projected rows
+/// [batch, 3*dim] into y [batch, dim]. State [width, dim] is shared and
+/// updated as if `conv_row` ran for pos..pos+batch-1 in order. Width is
+/// supported for any positive value; width 7 uses the specialized LFM3 path.
+pub fn Ops.conv_batch(ops: Ops, enc: metal.Encoder, projected: metal.Buffer, filter: metal.Buffer, state: metal.Buffer, y: metal.Buffer, pos: u64, dim: u64, width: u64, batch: u64) needs { metal.MetalSys } fails { metal.Error } {
+    require_dim(dim, "conv")?
+    require_positive(width, "conv width")?
+    require_positive(batch, "conv batch")?
+    if width > MAX_ELEMS || dim > MAX_ELEMS / 3 || batch > MAX_ELEMS / dim || batch > MAX_ELEMS / (3u64 * dim) {
+        fail metal.Error { message: "nn_metal: conv batch dimensions exceed 32-bit element indexing" }
+    }
+    let filter_elems = checked_elems(dim, width, "conv filter")?
+    let proj_total = batch * 3u64 * dim
+    let y_total = batch * dim
+    need(projected, proj_total * 4, "conv projected")?
+    need(filter, filter_elems * 2, "conv filter")?
+    need(state, filter_elems * 4, "conv state")?
+    need(y, y_total * 4, "conv output")?
+    let slot = (pos % width).to_u32()
+    let params: [u32; 4] = [dim.to_u32(), width.to_u32(), slot, batch.to_u32()]
+    enc.set_pipeline(ops.conv_batch_pipe)?
+    enc.set_buffers(0, [projected.at(0), filter.at(0), state.at(0), y.at(0)])?
     enc.set_u32s(4, params)?
     enc.dispatch((dim + 255) / 256, 1, 1, 256, 1, 1)?
     enc.memory_barrier(.Buffers)?
